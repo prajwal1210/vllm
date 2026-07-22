@@ -886,6 +886,12 @@ class Worker(WorkerBase):
                 return
             self.profiler.stop()
 
+    def update_tool_cache(self, tool_cache_entries: list) -> None:
+        self.model_runner.update_tool_cache(tool_cache_entries)
+
+    def clear_tool_cache(self, client_id: str | None = None) -> None:
+        self.model_runner.clear_tool_cache()
+
     def execute_dummy_batch(self) -> None:
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
         self.model_runner._dummy_run(num_tokens, uniform_decode=True)

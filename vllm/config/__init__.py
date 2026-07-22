@@ -38,6 +38,7 @@ from vllm.config.scheduler import SchedulerConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.speech_to_text import SpeechToTextConfig
 from vllm.config.structured_outputs import StructuredOutputsConfig
+from vllm.config.tool_speculator import ToolSpeculatorConfig
 from vllm.config.utils import (
     ConfigType,
     SupportsMetricsInfo,

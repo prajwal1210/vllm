@@ -73,8 +73,10 @@ class Request:
         block_hasher: Callable[["Request"], list["BlockHash"]] | None = None,
         resumable: bool = False,
         reasoning_ended: bool | None = None,
+        client_id: str | None = None,
     ) -> None:
         self.request_id = request_id
+        self.client_id = client_id
         self.client_index = client_index
         self.priority = priority
         self.sampling_params = sampling_params
@@ -198,6 +200,7 @@ class Request:
             block_hasher=block_hasher,
             resumable=request.resumable,
             reasoning_ended=request.reasoning_ended,
+            client_id=request.client_id,
         )
 
     def append_output_token_ids(

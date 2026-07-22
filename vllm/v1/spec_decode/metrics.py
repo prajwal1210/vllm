@@ -40,7 +40,10 @@ class SpecDecodingStats:
         self.num_drafts += 1
         self.num_draft_tokens += num_draft_tokens
         self.num_accepted_tokens += num_accepted_tokens
-        assert num_accepted_tokens <= self.num_spec_tokens
+        # Grow per-position array for variable-length proposals
+        # (e.g. tool_proposer with num_spec_tokens=0).
+        while num_accepted_tokens > len(self.num_accepted_tokens_per_pos):
+            self.num_accepted_tokens_per_pos.append(0)
         for i in range(num_accepted_tokens):
             self.num_accepted_tokens_per_pos[i] += 1
 

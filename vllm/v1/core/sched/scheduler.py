@@ -74,7 +74,23 @@ class Scheduler(SchedulerInterface):
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         include_finished_set: bool = False,
         log_stats: bool = False,
+        tool_cache: Any | None = None,
+        tool_tokenizer: Any | None = None,
+        tool_parser: Any | None = None,
+        eom_token_id: int | None = None,
+        tool_injection_mode: str = "rollback",
     ) -> None:
+        # Tool speculation (prefill injection).
+        self.tool_cache = tool_cache
+        self.tool_tokenizer = tool_tokenizer
+        self.tool_parser = tool_parser
+        self.eom_token_id = eom_token_id
+        # "rollback": discard decoded tokens, re-prefill canonical suffix.
+        # "append": keep decoded tokens, append cached tool output after EOM.
+        self.tool_injection_mode = tool_injection_mode
+        self._req_output_tokens: dict[str, list[int]] = {}
+        self._pending_injections: dict[str, list[int]] = {}
+
         self.vllm_config = vllm_config
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
@@ -406,6 +422,15 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            if num_new_tokens > 1:
+                logger.debug(
+                    "Scheduling %s: num_new=%d, num_tokens=%d, "
+                    "num_computed=%d, placeholders=%d",
+                    request.request_id, num_new_tokens,
+                    request.num_tokens_with_spec,
+                    request.num_computed_tokens,
+                    request.num_output_placeholders,
+                )
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(num_new_tokens, token_budget)
@@ -927,7 +952,10 @@ class Scheduler(SchedulerInterface):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             new_block_ids_to_zero=new_block_ids_to_zero,
+            injected_token_ids=self._pending_injections,
         )
+        # Clear pending injections after they're sent to worker.
+        self._pending_injections = {}
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1092,7 +1120,8 @@ class Scheduler(SchedulerInterface):
             if idx >= num_running_reqs:
                 assert not scheduled_in_prev_step
                 resumed_req_ids.add(req_id)
-            if not scheduled_in_prev_step:
+            if (not scheduled_in_prev_step
+                    or req_id in self._pending_injections):
                 all_token_ids[req_id] = req.all_token_ids.copy()
             new_block_ids.append(
                 req_to_new_blocks[req_id].get_block_ids(allow_none=True)
@@ -1312,6 +1341,7 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        self._pending_injections = {}
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
@@ -1399,7 +1429,8 @@ class Scheduler(SchedulerInterface):
             # Check for stop and update request status.
             if new_token_ids:
                 new_token_ids, stopped = self._update_request_with_output(
-                    request, new_token_ids
+                    request,
+                    new_token_ids,
                 )
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
@@ -1625,22 +1656,180 @@ class Scheduler(SchedulerInterface):
         return self.routed_experts_reader.get_routed_experts(indices=slot_mapping)
 
     def _update_request_with_output(
-        self, request: Request, new_token_ids: list[int]
+        self,
+        request: Request,
+        new_token_ids: list[int],
     ) -> tuple[list[int], bool]:
         # Append generated tokens and check for stop. Note that if
         # a request is still being prefilled, we expect the model runner
         # to return empty token ids for the request.
+        req_id = request.request_id
         stopped = False
         for num_new, output_token_id in enumerate(new_token_ids, 1):
             request.append_output_token_ids(output_token_id)
 
+            # Accumulate output tokens for tool call parsing.
+            if self.tool_cache is not None:
+                if req_id not in self._req_output_tokens:
+                    self._req_output_tokens[req_id] = []
+                self._req_output_tokens[req_id].append(output_token_id)
+
             # Check for stop and update request state.
             # This must be called before we make the EngineCoreOutput.
             stopped = check_stop(request, self.max_model_len)
+
+            # Tool speculation: if stopped by EOM token, try cache lookup.
+            if (stopped and self.eom_token_id is not None
+                    and output_token_id == self.eom_token_id):
+                result = self._try_inject_tool_output(request)
+                if result:
+                    injected, tool_output_tokens = result
+                    # Cache hit — suppress stop.
+                    request.status = RequestStatus.RUNNING
+                    request.stop_reason = None
+                    stopped = False
+                    if self.tool_injection_mode == "rollback":
+                        # KV rollback: clear decoded output (reasoning +
+                        # tool call) and replace with injection_tokens
+                        # from the cache — the exact baseline suffix
+                        # [tool_call + tool_output] matching what
+                        # apply_chat_template produces.
+                        num_decoded = len(request._output_token_ids)
+                        del request._output_token_ids[:]
+                        del request._all_token_ids[
+                            request.num_prompt_tokens:]
+                        request.block_hashes.clear()
+                        request.update_block_hashes()
+                        request.num_computed_tokens = \
+                            request.num_prompt_tokens
+                        request.append_output_token_ids(injected)
+                        self._pending_injections[req_id] = injected
+                        logger.info(
+                            "Tool cache hit for %s (rollback): cleared "
+                            "%d decoded tokens, injecting %d template "
+                            "tokens (rollback to prompt len %d)",
+                            req_id, num_decoded, len(injected),
+                            request.num_prompt_tokens)
+                    else:
+                        # Append mode: keep the model's decoded reasoning
+                        # + tool call + EOM and append only the cached
+                        # tool-output tokens. This leaves a prefill gap
+                        # that the worker fills next step. No rollback.
+                        request.append_output_token_ids(tool_output_tokens)
+                        self._pending_injections[req_id] = \
+                            list(tool_output_tokens)
+                        logger.info(
+                            "Tool cache hit for %s (append): keeping "
+                            "decoded tokens, appending %d tool-output "
+                            "tokens",
+                            req_id, len(tool_output_tokens))
+                    # Validate the injection at the token level: the worker
+                    # should prefill exactly `expected_gap` tokens (the
+                    # pending injection) starting after num_computed_tokens.
+                    pending = self._pending_injections.get(req_id, [])
+                    total = len(request._all_token_ids)
+                    expected_gap = total - request.num_computed_tokens
+                    decoded = ""
+                    if self.tool_tokenizer is not None:
+                        try:
+                            decoded = self.tool_tokenizer.decode(
+                                pending, skip_special_tokens=False)
+                        except Exception:
+                            decoded = "<decode-failed>"
+                    ok = "OK" if expected_gap == len(pending) else "MISMATCH"
+                    logger.info(
+                        "[TOOL-VALIDATE][sched] req=%s mode=%s %s | "
+                        "prompt_len=%d num_computed=%d total_tokens=%d "
+                        "expected_prefill_gap=%d pending_inject_len=%d | "
+                        "injected_decoded=%r",
+                        req_id, self.tool_injection_mode, ok,
+                        request.num_prompt_tokens,
+                        request.num_computed_tokens, total,
+                        expected_gap, len(pending), decoded[:240])
+                    # Send EOM + tool output tokens (tool result +
+                    # generation prompt) to the output processor.
+                    # The detokenizer already has reasoning + tool
+                    # call; adding EOM + tool result completes the
+                    # sequence so the response contains all three
+                    # parts and the tool parser sees valid output.
+                    new_token_ids = ([self.eom_token_id]
+                                     + list(tool_output_tokens))
+                    # Reset accumulator for next tool call.
+                    self._req_output_tokens[req_id] = []
+                    break  # Injected tokens are trusted; skip loop.
+
             if stopped:
                 del new_token_ids[num_new:]  # Trim new tokens if needed.
                 break
         return new_token_ids, stopped
+
+    def _try_inject_tool_output(
+        self, request: Request
+    ) -> tuple[list[int], list[int]] | None:
+        """Parse tool call from accumulated output, look up cache.
+
+        Returns (injection_tokens, tool_output_tokens) on hit:
+        - injection_tokens: full [tool_call + tool_output] for KV prefill
+        - tool_output_tokens: just [tool_result + gen_prompt] to send to
+          the output processor so the response contains reasoning +
+          tool call + tool result + content.
+        """
+        import json
+
+        if (self.tool_parser is None or self.tool_tokenizer is None
+                or self.tool_cache is None):
+            return None
+
+        req_id = request.request_id
+        output_tokens = self._req_output_tokens.get(req_id, [])
+        if not output_tokens:
+            return None
+
+        try:
+            current_seq = [int(t) for t in output_tokens]
+            model_output = self.tool_tokenizer.decode(
+                current_seq, skip_special_tokens=False)
+            logger.debug("Tool parse input (%d tokens): %s",
+                         len(current_seq), model_output[:200])
+
+            extracted = self.tool_parser.extract_tool_calls(
+                model_output=model_output,
+                request=None,  # type: ignore[arg-type]
+                token_ids=current_seq,
+            )
+            if not (extracted.tools_called and extracted.tool_calls):
+                return None
+
+            tool_call = extracted.tool_calls[-1]
+            tool_name = tool_call.function.name
+            tool_args_str = tool_call.function.arguments
+            if not (tool_name and tool_args_str):
+                return None
+
+            tool_params = json.loads(tool_args_str)
+            cached_entry = self.tool_cache.get(
+                tool_name, tool_params, client_id=request.client_id)
+            if (cached_entry is None
+                    or cached_entry.injection_tokens is None):
+                logger.debug("Cache miss for tool: %s", tool_name)
+                return None
+
+            tool_output_toks = cached_entry.tool_output_tokens or []
+
+            logger.info("Cache hit for tool: %s %s (%d inject, "
+                        "%d tool_output tokens)",
+                        tool_name, tool_params,
+                        len(cached_entry.injection_tokens),
+                        len(tool_output_toks))
+            return (cached_entry.injection_tokens, tool_output_toks)
+
+        except json.JSONDecodeError:
+            logger.debug("Failed to parse tool args JSON for %s",
+                         req_id)
+            return None
+        except Exception:
+            logger.exception("Tool output lookup error for %s", req_id)
+            return None
 
     def _free_encoder_inputs(self, request: Request) -> None:
         cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
@@ -1812,6 +2001,8 @@ class Scheduler(SchedulerInterface):
 
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)
+            # Clean up tool speculation state.
+            self._req_output_tokens.pop(request.request_id, None)
 
         return [(r.request_id, r.client_index) for r in valid_requests]
 

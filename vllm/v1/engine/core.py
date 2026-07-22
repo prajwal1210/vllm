@@ -140,6 +140,42 @@ class EngineCore:
             * vllm_config.parallel_config.prefill_context_parallel_size
         )
 
+        # Tool speculation (prefill injection): init ToolCache in EngineCore.
+        tool_cache = None
+        tool_tokenizer = None
+        tool_parser = None
+        eom_token_id = None
+        tool_injection_mode = "rollback"
+        ts_cfg = vllm_config.tool_speculator_config
+        logger.info("ToolSpeculatorConfig: %s", ts_cfg)
+        if ts_cfg is not None:
+            from vllm.tokenizers import get_tokenizer
+            from vllm.tool_cache import ToolCache
+            from vllm.tool_parsers import ToolParserManager
+
+            tool_tokenizer = get_tokenizer(
+                vllm_config.model_config.tokenizer,
+                tokenizer_mode=vllm_config.model_config.tokenizer_mode,
+                trust_remote_code=(
+                    vllm_config.model_config.trust_remote_code),
+            )
+            tool_cache = ToolCache(
+                tokenizer=tool_tokenizer,
+                model_name=vllm_config.model_config.model,
+                tool_stop_token_id=ts_cfg.tool_stop_token_id,
+            )
+            eom_token_id = ts_cfg.tool_stop_token_id
+            tool_injection_mode = ts_cfg.injection_mode
+            parser_name = ts_cfg.tool_call_parser
+            if parser_name:
+                try:
+                    parser_cls = ToolParserManager.get_tool_parser(
+                        parser_name)
+                    tool_parser = parser_cls(tool_tokenizer)
+                except Exception:
+                    logger.exception("Failed to init tool parser %s",
+                                     parser_name)
+
         self.scheduler: SchedulerInterface = Scheduler(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
@@ -147,6 +183,11 @@ class EngineCore:
             include_finished_set=include_finished_set,
             log_stats=self.log_stats,
             block_size=scheduler_block_size,
+            tool_cache=tool_cache,
+            tool_tokenizer=tool_tokenizer,
+            tool_parser=tool_parser,
+            eom_token_id=eom_token_id,
+            tool_injection_mode=tool_injection_mode,
         )
         self.use_spec_decode = vllm_config.speculative_config is not None
         if self.scheduler.connector is not None:  # type: ignore
@@ -732,6 +773,28 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
+        # Tool cache updates go to BOTH scheduler (full-key lookup)
+        # AND workers (ToolProposer name-only lookup).
+        if method == "update_tool_cache":
+            tc = getattr(self.scheduler, 'tool_cache', None)
+            if tc is not None:
+                for entry in args[0]:
+                    tc.upsert(
+                        name=entry["name"],
+                        params=entry.get("params"),
+                        output=entry["output"],
+                        client_id=entry.get("client_id"),
+                    )
+            # Forward to workers for ToolProposer's cache.
+            return self.model_executor.collective_rpc(
+                method, timeout, args, kwargs)
+        if method == "clear_tool_cache":
+            tc = getattr(self.scheduler, 'tool_cache', None)
+            if tc is not None:
+                tc.clear(client_id=args[0] if args else None)
+            # Forward to workers for ToolProposer's cache.
+            return self.model_executor.collective_rpc(
+                method, timeout, args, kwargs)
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:

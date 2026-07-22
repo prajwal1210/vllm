@@ -510,6 +510,7 @@ class GPUModelRunner(
         # the last PP rank. This is not ideal if there are many
         # layers in the draft model.
         if self.speculative_config and get_pp_group().is_last_rank:
+            from vllm.v1.spec_decode.tool_proposer import ToolProposer
             self.drafter: (
                 NgramProposer  # noqa: F823
                 | NgramProposerGPU
@@ -518,6 +519,7 @@ class GPUModelRunner(
                 | DraftModelProposer
                 | MedusaProposer
                 | ExtractHiddenStatesProposer
+                | ToolProposer
             )
             if self.speculative_config.method == "ngram":
                 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
@@ -563,6 +565,8 @@ class GPUModelRunner(
                     vllm_config=self.vllm_config, device=self.device
                 )
                 self.use_aux_hidden_state_outputs = True
+            elif self.speculative_config.method == "tool_proposer":
+                self.drafter = ToolProposer(self.vllm_config)
             else:
                 raise ValueError(
                     "Unknown speculative decoding method: "
@@ -1352,6 +1356,39 @@ class GPUModelRunner(
         for request in reqs_to_add:
             self.input_batch.add_request(request)
             self.input_batch.update_req_spec_token_ids(request, scheduled_spec_tokens)
+
+        # Write injected tool output tokens to token_ids_cpu.
+        # Prefill injection: the scheduler appended cached tool output
+        # tokens to the request, creating a prefill gap. We need the
+        # actual token IDs in token_ids_cpu for the model forward pass.
+        for req_id, _tokens in scheduler_output.injected_token_ids.items():
+            req_index = self.input_batch.req_id_to_index.get(req_id)
+            if req_index is None:
+                logger.warning(
+                    "[TOOL-VALIDATE][worker] req=%s in injected_token_ids "
+                    "but not in batch (req_index=None) -- injection skipped",
+                    req_id)
+                continue
+            all_toks = req_data.all_token_ids.get(req_id)
+            if all_toks is not None:
+                n = len(all_toks)
+                self.input_batch.token_ids_cpu[req_index, :n] = all_toks
+                self.input_batch.num_tokens_no_spec[req_index] = n
+                # Validate: confirm the worker is prefilling the injected
+                # tokens. num_scheduled is this step's prefill chunk; the
+                # last `len(injected)` tokens of all_toks are the suffix.
+                num_sched = scheduler_output.num_scheduled_tokens.get(
+                    req_id, 0)
+                inj = scheduler_output.injected_token_ids[req_id]
+                logger.info(
+                    "[TOOL-VALIDATE][worker] req=%s wrote %d total tokens, "
+                    "num_scheduled(prefill_chunk)=%d, injected_len=%d, "
+                    "injected_tail_ids=%s",
+                    req_id, n, num_sched, len(inj), inj[-12:])
+            else:
+                logger.warning(
+                    "[TOOL-VALIDATE][worker] req=%s missing all_token_ids "
+                    "snapshot -- nothing written", req_id)
 
         # Condense the batched states if there are gaps left by removed requests
         self.input_batch.condense()
@@ -4394,6 +4431,12 @@ class GPUModelRunner(
         self.input_batch.prev_req_id_to_index = prev_req_id_to_index
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        # List-based proposers (ngram, tool_proposer) store drafts as
+        # list[list[int]] and may use num_spec_tokens=0.
+        if isinstance(self._draft_token_ids, list):
+            draft_token_ids = self._draft_token_ids
+            self._draft_token_ids = None
+            return DraftTokenIds(self.input_batch.req_ids, draft_token_ids)
         if not self.num_spec_tokens or not self._draft_token_req_ids:
             return None
         draft_token_ids, req_ids = self._get_draft_token_ids_cpu()
@@ -4545,6 +4588,20 @@ class GPUModelRunner(
             assert isinstance(self.drafter, SuffixDecodingProposer)
             draft_token_ids = self.drafter.propose(
                 self.input_batch, sampled_token_ids, slot_mappings=slot_mappings
+            )
+        elif spec_config.method == "tool_proposer":
+            from vllm.v1.spec_decode.tool_proposer import ToolProposer
+
+            assert isinstance(sampled_token_ids, list)
+            assert isinstance(self.drafter, ToolProposer)
+            draft_token_ids = self.drafter.propose(
+                sampled_token_ids,
+                self.input_batch.req_ids,
+                self.input_batch.num_tokens_no_spec,
+                self.input_batch.token_ids_cpu,
+                self.input_batch.num_prompt_tokens,
+                getattr(self.input_batch,
+                        'spec_decode_unsupported_reqs', set()),
             )
         elif spec_config.method == "medusa":
             assert isinstance(sampled_token_ids, list)
@@ -4714,6 +4771,20 @@ class GPUModelRunner(
             )
 
         return draft_token_ids
+
+    def update_tool_cache(
+        self, tool_cache_entries: list[dict[str, Any]]
+    ) -> None:
+        from vllm.v1.spec_decode.tool_proposer import ToolProposer
+        if hasattr(self, 'drafter') and isinstance(
+                self.drafter, ToolProposer):
+            self.drafter.update_tool_cache(tool_cache_entries)
+
+    def clear_tool_cache(self) -> None:
+        from vllm.v1.spec_decode.tool_proposer import ToolProposer
+        if hasattr(self, 'drafter') and isinstance(
+                self.drafter, ToolProposer):
+            self.drafter.clear_tool_cache()
 
     def update_config(self, overrides: dict[str, Any]) -> None:
         allowed_config_names = {"load_config", "model_config"}

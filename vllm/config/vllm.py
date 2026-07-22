@@ -46,6 +46,7 @@ from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
 from .speculative import EagleModelTypes, NgramGPUTypes, SpeculativeConfig
 from .structured_outputs import StructuredOutputsConfig
+from .tool_speculator import ToolSpeculatorConfig
 from .utils import SupportsHash, config, replace
 from .weight_transfer import WeightTransferConfig
 
@@ -279,6 +280,8 @@ class VllmConfig:
     """LoRA configuration."""
     speculative_config: SpeculativeConfig | None = None
     """Speculative decoding configuration."""
+    tool_speculator_config: ToolSpeculatorConfig | None = None
+    """Tool speculator configuration (separate from spec decode)."""
     structured_outputs_config: StructuredOutputsConfig = Field(
         default_factory=StructuredOutputsConfig
     )
@@ -773,6 +776,13 @@ class VllmConfig:
                 logger.warning_once(
                     "Async scheduling is not compatible with "
                     "disable_padded_drafter_batch=True and will be disabled.",
+                    scope="local",
+                )
+                self.scheduler_config.async_scheduling = False
+            elif self.tool_speculator_config is not None:
+                logger.warning_once(
+                    "Async scheduling is not yet compatible with "
+                    "tool speculation and will be disabled.",
                     scope="local",
                 )
                 self.scheduler_config.async_scheduling = False

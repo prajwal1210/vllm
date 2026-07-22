@@ -254,6 +254,7 @@ class ModelRunnerOutput:
     cudagraph_stats: CUDAGraphStat | None = None
 
 
+
 # ModelRunnerOutput wrapper for async scheduling.
 class AsyncModelRunnerOutput(ABC):
     @abstractmethod

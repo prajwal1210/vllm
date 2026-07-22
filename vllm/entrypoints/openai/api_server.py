@@ -154,6 +154,35 @@ async def build_async_engine_client_from_engine_args(
             async_llm.shutdown()
 
 
+def _register_tool_cache_endpoint(app: FastAPI) -> None:
+    """Register the /v1/cache-tool-output endpoint for speculative tool calling."""
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    from vllm.entrypoints.openai.engine.protocol import CachedToolOutputPayload
+
+    @app.post("/v1/cache-tool-output")
+    async def cache_tool_output(
+        entries: list[CachedToolOutputPayload], raw_request: Request
+    ) -> JSONResponse:
+        engine_client: EngineClient = raw_request.app.state.engine_client
+        entries_data = [entry.model_dump() for entry in entries]
+        await engine_client.collective_rpc(
+            "update_tool_cache", args=(entries_data,)
+        )
+        return JSONResponse(content={"cached": len(entries_data)})
+
+    @app.post("/v1/clear-tool-cache")
+    async def clear_tool_cache(
+        client_id: str | None = None, raw_request: Request = None
+    ) -> JSONResponse:
+        engine_client: EngineClient = raw_request.app.state.engine_client
+        await engine_client.collective_rpc(
+            "clear_tool_cache", args=(client_id,)
+        )
+        return JSONResponse(content={"status": "ok"})
+
+
 def build_app(
     args: Namespace,
     supported_tasks: tuple["SupportedTask", ...] | None = None,
@@ -245,6 +274,9 @@ def build_app(
         from vllm.entrypoints.pooling import register_pooling_api_routers
 
         register_pooling_api_routers(app, supported_tasks, model_config)
+
+    # Tool cache endpoint for speculative tool calling.
+    _register_tool_cache_endpoint(app)
 
     app.root_path = args.root_path
     app.add_middleware(

@@ -55,6 +55,7 @@ SpeculativeMethod = Literal[
     "mlp_speculator",
     "draft_model",
     "suffix",
+    "tool_proposer",
     EagleModelTypes,
     NgramGPUTypes,
 ]
@@ -177,6 +178,19 @@ class SpeculativeConfig:
     draft_load_config: LoadConfig | None = None
     """Load config for the draft model. If not specified, will use the load
     config from the target model."""
+
+    # Tool proposer configuration
+    tool_start_token_id: int | None = None
+    """Token ID that marks the start of a tool call (e.g. 44580 for gpt-oss).
+    Used by ToolProposer to detect tool name boundaries."""
+    tool_name_end_token_ids: list[int] | None = None
+    """Token IDs that mark the end of a tool name (e.g. [200003, 200005]
+    for gpt-oss). Triggers name-only cache lookup."""
+    tool_stop_token_id: int | None = None
+    """Token ID that marks end of message (EOM). Used by scheduler for
+    full-key cache lookup."""
+    tool_call_parser: str | None = None
+    """Name of the tool call parser for extracting tool calls."""
 
     rejection_sample_method: RejectionSampleMethod = "strict"
     """Whether to use strict (target and draft sampled tokens match exactly)
@@ -369,6 +383,19 @@ class SpeculativeConfig:
                 "method `%s` is deprecated and replaced with mtp.", self.method
             )
             self.method = "mtp"
+
+        # Tool proposer: no draft model, no token tree, just cache lookup.
+        # num_speculative_tokens=0 avoids buffer allocation overhead and
+        # keeps uniform_decode_query_len=1 for CUDA graph efficiency.
+        # Variable-length proposals are returned as list[list[int]].
+        if self.method == "tool_proposer":
+            self.num_speculative_tokens = 0
+            self.model = "tool_proposer"
+            self.draft_model_config = self.target_model_config
+            self.draft_parallel_config = self.target_parallel_config
+            self.prompt_lookup_max = 0
+            self.prompt_lookup_min = 0
+            return self
 
         if self.model is None and self.num_speculative_tokens is not None:
             if self.method == "mtp":
@@ -781,7 +808,8 @@ class SpeculativeConfig:
                 "n_predict parameter."
             )
 
-        if self.num_speculative_tokens <= 0:
+        if (self.num_speculative_tokens <= 0
+                and self.method != "tool_proposer"):
             raise ValueError(
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
@@ -866,11 +894,15 @@ class SpeculativeConfig:
     def use_ngram_gpu(self) -> bool:
         return self.method == "ngram_gpu"
 
+    def uses_tool_proposer(self) -> bool:
+        return self.method == "tool_proposer"
+
     def __repr__(self) -> str:
         method = self.method
         model = (
             None
-            if method in ("ngram", "suffix", "extract_hidden_states")
+            if method in ("ngram", "suffix", "extract_hidden_states",
+                         "tool_proposer")
             else self.draft_model_config.model
         )
         num_spec_tokens = self.num_speculative_tokens

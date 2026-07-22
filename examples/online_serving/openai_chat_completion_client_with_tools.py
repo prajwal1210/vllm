@@ -136,7 +136,7 @@ def main():
     model = models.data[0].id
 
     chat_completion = client.chat.completions.create(
-        messages=messages, model=model, tools=tools
+        messages=messages, model=model, tools=tools, temperature=0
     )
 
     print("-" * 70)
@@ -144,17 +144,13 @@ def main():
     print(chat_completion)
     print("-" * 70)
 
-    # Stream tool calls
-    chunks = handle_tool_calls_stream(client, messages, model, tools)
-    print("-" * 70)
-
-    # Handle arguments from streamed tool calls
-    arguments = handle_tool_calls_arguments(chunks)
-
-    if len(arguments):
-        print(f"streamed tool call arguments: {arguments[-1]}\n")
-
-    print("-" * 70)
+    # If content is present, injection already provided the answer —
+    # no need to follow up with tool results.
+    if chat_completion.choices[0].message.content:
+        print("Content already present (tool output injected):")
+        print(chat_completion.choices[0].message.content)
+        print("-" * 70)
+        return
 
     # Add tool call results to the conversation
     messages.append(

@@ -1498,9 +1498,31 @@ class EngineArgs:
         SpeculativeConfig object. The `speculative_config` can either be
         provided as a JSON string input via CLI arguments or directly as a
         dictionary from the engine.
+
+        If method is 'tool_speculator', creates a SpeculativeConfig with
+        method='tool_proposer' for the spec-dec ToolProposer (name-only
+        cache hits), alongside the separate ToolSpeculatorConfig for
+        scheduler-side full-key injection.
         """
         if self.speculative_config is None:
             return None
+
+        # Tool speculator: create SpeculativeConfig for ToolProposer.
+        if self.speculative_config.get("method") == "tool_speculator":
+            spec_dict = {
+                "method": "tool_proposer",
+                "tool_start_token_id": self.speculative_config.get(
+                    "tool_start_token_id"),
+                "tool_name_end_token_ids": self.speculative_config.get(
+                    "tool_name_end_token_ids"),
+                "tool_stop_token_id": self.speculative_config.get(
+                    "tool_stop_token_id"),
+                "tool_call_parser": self.speculative_config.get(
+                    "tool_call_parser"),
+                "target_model_config": target_model_config,
+                "target_parallel_config": target_parallel_config,
+            }
+            return SpeculativeConfig(**spec_dict)
 
         # Note(Shangming): These parameters are not obtained from the cli arg
         # '--speculative-config' and must be passed in when creating the engine
@@ -1512,6 +1534,24 @@ class EngineArgs:
             }
         )
         return SpeculativeConfig(**self.speculative_config)
+
+    def create_tool_speculator_config(self):
+        """Create ToolSpeculatorConfig if method is 'tool_speculator'."""
+        if self.speculative_config is None:
+            return None
+        if self.speculative_config.get("method") != "tool_speculator":
+            return None
+
+        from vllm.config.tool_speculator import ToolSpeculatorConfig
+        return ToolSpeculatorConfig(
+            tool_call_parser=self.speculative_config.get("tool_call_parser"),
+            tool_stop_token_id=self.speculative_config.get(
+                "tool_stop_token_id"),
+            num_speculative_tokens=self.speculative_config.get(
+                "num_speculative_tokens", 256),
+            injection_mode=self.speculative_config.get(
+                "injection_mode", "rollback"),
+        )
 
     def create_engine_config(
         self,
@@ -1805,6 +1845,7 @@ class EngineArgs:
             target_model_config=model_config,
             target_parallel_config=parallel_config,
         )
+        tool_speculator_config = self.create_tool_speculator_config()
 
         assert self.max_num_batched_tokens is not None, (
             "max_num_batched_tokens must be set by this point"
@@ -1976,6 +2017,7 @@ class EngineArgs:
             kernel_config=kernel_config,
             lora_config=lora_config,
             speculative_config=speculative_config,
+            tool_speculator_config=tool_speculator_config,
             structured_outputs_config=self.structured_outputs_config,
             observability_config=observability_config,
             compilation_config=compilation_config,

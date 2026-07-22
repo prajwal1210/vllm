@@ -66,6 +66,24 @@ class ErrorResponse(OpenAIBaseModel):
     error: ErrorInfo
 
 
+class CachedToolOutputPayload(BaseModel):
+    """Payload for caching tool outputs via /v1/cache-tool-output."""
+    name: str = Field(..., description="Tool name.")
+    params: dict[str, Any] | None = Field(
+        default=None,
+        description="Tool parameters used as part of the cache key.",
+    )
+    output: Any = Field(..., description="Cached tool output.")
+    client_id: str | None = Field(
+        default=None,
+        description="Client ID for cache isolation.",
+    )
+    keep_alive: int | None = Field(
+        default=None,
+        description="Cache TTL in seconds (currently ignored).",
+    )
+
+
 class ModelPermission(OpenAIBaseModel):
     id: str = Field(default_factory=lambda: f"modelperm-{random_uuid()}")
     object: str = "model_permission"
