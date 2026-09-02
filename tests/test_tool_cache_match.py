@@ -1,10 +1,20 @@
-"""Test that engine-cache injection produces identical output to baseline at temp=0.
+"""Correctness gate for engine-cache tool injection.
 
 Flow:
   1. Send each prompt to the server (no cache) — baseline. Capture tool results.
   2. POST captured tool results to /v1/cache-tool-output.
-  3. Send the same prompts again — engine cache should hit, inject, and produce
-     identical final output.
+  3. Send the same prompts again — engine cache should hit and inject.
+
+A prompt PASSES phase 3 when both hold:
+  - injected:  the answer came back in one call, with no client-side tool
+               round-trip (rounds == 0). This is what injection buys us.
+  - grounded:  the answer reflects the cached tool output — the cached
+               temperature and/or condition appear in the text.
+
+Exact string equality against the baseline is NOT the criterion. The model is
+not bitwise reproducible, and "rollback" and "append" injection deliberately
+leave different KV state, so identical wording is not expected. Exact matches
+are still counted and reported, but only as an observation.
 
 Usage:
   python tests/test_tool_cache_match.py \
@@ -14,21 +24,43 @@ Usage:
 import argparse
 import asyncio
 import json
+import re
 import sys
 import importlib
+from pathlib import Path
 
 import requests
 from openai import AsyncOpenAI
 
-# Import shared tools module, avoiding collision with tests/tools/
-_spec = importlib.util.spec_from_file_location(
-    "shared_tools",
-    "/pscratch/sd/p/prajwal/SpecDec/spec-vllm/spec-tools/experiments/shared/tools.py",
-)
+# Import shared tools module, avoiding collision with tests/tools/.
+# Use this repo's copy so the gate does not depend on the older ../spec-vllm tree.
+_TOOLS_PATH = (Path(__file__).resolve().parent.parent
+               / "spec-tools/experiments/shared/tools.py")
+_spec = importlib.util.spec_from_file_location("shared_tools", _TOOLS_PATH)
 _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 get_weather_tools = _mod.get_weather_tools
 get_weather_tool_prompts = _mod.get_weather_tool_prompts
+
+
+def parse_tool_output(text):
+    """Pull (temp, condition) out of "It's 92 degrees Fahrenheit and sunny in X."."""
+    temp = re.search(r"It's\s+(\d+)\s+degrees", text or "")
+    cond = re.search(r"\band\s+(sunny|cloudy|rainy|windy)\b", text or "")
+    return (temp.group(1) if temp else None,
+            cond.group(1) if cond else None)
+
+
+def check_grounded(output, temp, condition):
+    """Does the answer reflect the cached tool output?
+
+    The model may reformat ("92 °F") or convert units, so the temperature and
+    the condition are checked independently and either one counts.
+    """
+    text = (output or "").lower()
+    saw_temp = bool(temp) and re.search(rf"\b{re.escape(temp)}\b", text) is not None
+    saw_cond = bool(condition) and condition in text
+    return saw_temp, saw_cond
 
 
 async def run_prompt(client, model, prompt, tool_defs, tools):
@@ -91,10 +123,13 @@ async def main(args):
     # --- Phase 1: Baseline (no cache) ---
     print("=== Phase 1: Baseline (temp=0, no cache) ===")
     baseline = {}
+    cached_for = {}  # prompt -> the tool output that phase 2 will cache
     all_tool_results = []
     for prompt in prompts:
         output, tool_results, fr, has_tc = await run_prompt(client, args.model, prompt, tool_defs, tools)
         baseline[prompt] = output
+        if tool_results:
+            cached_for[prompt] = tool_results[0]["output"]
         all_tool_results.extend(tool_results)
         tc_str = f" (tool: {tool_results[0]['name']})" if tool_results else ""
         print(f"  {prompt[:60]}{tc_str}")
@@ -111,27 +146,44 @@ async def main(args):
 
     # --- Phase 3: Engine cache (same prompts, temp=0) ---
     print("\n=== Phase 3: Engine cache (temp=0, cache populated) ===")
-    matches = 0
-    mismatches = 0
+    passed = 0
+    failed = []
+    exact_matches = 0
     for prompt in prompts:
         output, tool_results, fr, has_tc = await run_prompt(client, args.model, prompt, tool_defs, tools)
-        bl = baseline[prompt]
-        match = (output == bl)
-        if match:
-            matches += 1
-            status = "MATCH"
+        rounds = len(tool_results)
+        temp, condition = parse_tool_output(cached_for.get(prompt, ""))
+        saw_temp, saw_cond = check_grounded(output, temp, condition)
+
+        injected = (rounds == 0)
+        grounded = saw_temp or saw_cond
+        ok = injected and grounded
+        if ok:
+            passed += 1
         else:
-            mismatches += 1
-            status = "DIFF"
-            if tool_results:
-                status += f" ({len(tool_results)} round-trips)"
+            reason = ("no injection: fell back to a client round-trip"
+                      if not injected else
+                      f"not grounded: cached temp={temp} condition={condition} "
+                      f"absent from the answer")
+            failed.append((prompt, reason, output))
+        if output == baseline[prompt]:
+            exact_matches += 1
 
-        print(f"  [{status}] {prompt[:60]}  (finish={fr}, has_tc={has_tc}, rounds={len(tool_results)})")
-        if not match:
-            print(f"    BL: {(bl or '(none)')}")
-            print(f"    EC: {(output or '(none)')}")
+        signals = (f"injected={'Y' if injected else 'N'} "
+                   f"temp={'Y' if saw_temp else '-'} "
+                   f"cond={'Y' if saw_cond else '-'}")
+        print(f"  [{'PASS' if ok else 'FAIL'}] {prompt[:52]:52s} "
+              f"{signals}  (finish={fr}, rounds={rounds})")
 
-    print(f"\n=== Results: {matches} match, {mismatches} diff out of {len(prompts)} ===")
+    print(f"\n=== Gate: {passed}/{len(prompts)} passed ===")
+    for prompt, reason, output in failed:
+        print(f"  FAIL {prompt[:60]}")
+        print(f"       {reason}")
+        print(f"       got: {(output or '(none)')[:200]}")
+    print(f"\n(informational) byte-identical to baseline: "
+          f"{exact_matches}/{len(prompts)} — not a pass criterion; "
+          f"the model is not bitwise reproducible.")
+    return 0 if passed == len(prompts) else 1
 
 
 if __name__ == "__main__":
@@ -139,4 +191,4 @@ if __name__ == "__main__":
     parser.add_argument("--api-base-url", default="http://0.0.0.0:8000/v1")
     parser.add_argument("--model", required=True)
     parser.add_argument("--num-prompts", type=int, default=None)
-    asyncio.run(main(parser.parse_args()))
+    sys.exit(asyncio.run(main(parser.parse_args())))

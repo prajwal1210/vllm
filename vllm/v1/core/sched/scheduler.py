@@ -1746,13 +1746,18 @@ class Scheduler(SchedulerInterface):
                         request.num_prompt_tokens,
                         request.num_computed_tokens, total,
                         expected_gap, len(pending), decoded[:240])
-                    # Send EOM + tool output tokens (tool result +
-                    # generation prompt) to the output processor.
-                    # The detokenizer already has reasoning + tool
-                    # call; adding EOM + tool result completes the
-                    # sequence so the response contains all three
-                    # parts and the tool parser sees valid output.
-                    new_token_ids = ([self.eom_token_id]
+                    # Send this step's tokens up to and including the
+                    # EOM, followed by the tool output tokens, to the
+                    # output processor. Keep the tokens sampled earlier
+                    # in this same step: with the ToolProposer active a
+                    # single step can carry `json<|message|>{args}` plus
+                    # a bonus `<|call|>`, and dropping them leaves the
+                    # detokenizer with `<|constrain|>` followed straight
+                    # by `<|call|>` (HarmonyError: unexpected tokens
+                    # remaining in message header). `num_new` is the
+                    # 1-based index of the EOM token, so the slice is
+                    # inclusive of it.
+                    new_token_ids = (new_token_ids[:num_new]
                                      + list(tool_output_tokens))
                     # Reset accumulator for next tool call.
                     self._req_output_tokens[req_id] = []
