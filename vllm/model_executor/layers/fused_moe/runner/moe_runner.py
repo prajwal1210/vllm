@@ -54,6 +54,8 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 
+from vllm.model_executor.layers.fused_moe import moeinf_instrument as _mi
+
 logger = init_logger(__name__)
 
 
@@ -617,6 +619,7 @@ class MoERunner(MoERunnerInterface):
 
         if self.routed_experts.quant_method.is_monolithic:
             # Monolithic kernels: pass router_logits to routed_experts
+            _mi.warn_monolithic_once()
             fused_out = self.routed_experts.forward_monolithic(
                 x=hidden_states,
                 router_logits=router_logits,
@@ -631,6 +634,8 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
 
+            # MoEInf (VLLM_LOG_EXPERT_LOAD): this rank's local load + fused MoE time.
+            _ilog = _mi.expert_log_begin(self.router, topk_ids)
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
                 topk_weights=topk_weights,
@@ -638,6 +643,8 @@ class MoERunner(MoERunnerInterface):
                 shared_experts=self._shared_experts,
                 shared_experts_input=shared_experts_input,
             )
+            if _ilog is not None:
+                _mi.expert_log_end(_ilog)
 
         self._maybe_apply_shared_experts(
             shared_experts_input,
@@ -1051,6 +1058,8 @@ class MoERunner(MoERunnerInterface):
         This is used later in forward pass, where we get the expert mapping
         and record the load metrics in `expert_load_view`.
         """
+        # MoEInf: the MoE ordinal keys route/load recording (moeinf_instrument).
+        self.router.moeinf_layer_idx = moe_layer_idx
         if self.router.eplb_state is not None:
             self.router.eplb_state.set_layer_state(
                 moe_layer_idx,

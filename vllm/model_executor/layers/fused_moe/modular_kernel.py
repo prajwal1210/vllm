@@ -42,6 +42,29 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
 
+
+# ---- MoEInf kernel-only GEMM timer (read back by moeinf_instrument) ----------
+# The rank-LOCAL grouped GEMM is `self.fused_experts.apply`, run strictly BETWEEN
+# prepare/dispatch and finalize/combine inside `_fused_experts`, so timing just
+# that call EXCLUDES the dispatch/combine collectives (barriers that would
+# equalize ranks). Armed per call; events are illegal during CUDA-graph capture.
+_moeinf_want = False
+_moeinf_last_kernel_ms = None
+_moeinf_ev0 = None
+_moeinf_ev1 = None
+
+
+def moeinf_arm():
+    """Request a kernel-only timing of the next local GEMM; clear the reading."""
+    global _moeinf_want, _moeinf_last_kernel_ms
+    _moeinf_want = True
+    _moeinf_last_kernel_ms = None
+
+
+def moeinf_read():
+    """Kernel-only GEMM ms from the most recent apply (None if not timed)."""
+    return _moeinf_last_kernel_ms
+
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
 # The goal is to be able to utilize different communication mechanisms with
@@ -1305,6 +1328,18 @@ class FusedMoEKernelModularImpl:
         if M_full == 0:
             return torch.empty_like(a1q, dtype=in_dtype)
 
+        # MoEInf: time the rank-LOCAL grouped GEMM only (see moeinf_arm).
+        global _moeinf_want, _moeinf_ev0, _moeinf_ev1, _moeinf_last_kernel_ms
+        _lg = _moeinf_want and not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        _moeinf_want = False
+        if _lg:
+            if _moeinf_ev0 is None:
+                _moeinf_ev0 = torch.cuda.Event(enable_timing=True)
+                _moeinf_ev1 = torch.cuda.Event(enable_timing=True)
+            _moeinf_ev0.record()
+
         workspace13, workspace2, fused_out = self._allocate_buffers(
             in_dtype,
             a1q.device,
@@ -1356,6 +1391,11 @@ class FusedMoEKernelModularImpl:
             expert_tokens_meta=expert_tokens_meta,
             apply_router_weight_on_input=apply_router_weight_on_input,
         )
+
+        if _lg:
+            _moeinf_ev1.record()
+            _moeinf_ev1.synchronize()
+            _moeinf_last_kernel_ms = _moeinf_ev0.elapsed_time(_moeinf_ev1)
 
         return fused_out
 

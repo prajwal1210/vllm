@@ -41,6 +41,7 @@ from vllm.config.ec_manager_config import EncoderCacheManagerMetadata
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.token_recorder import capture_batch_keys, should_capture
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.distributed.parallel_state import (
@@ -249,6 +250,41 @@ if TYPE_CHECKING:
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
 logger = init_logger(__name__)
+
+# ---- MoEInf full-forward timer (per execute step) ---------------------------
+# VLLM_LOG_FORWARD=<path>: CUDA-event time the WHOLE model forward (attention +
+# MoE + all2all) per call to _model_forward, keyed by num input tokens. Measures
+# the real per-batch forward time (max-rank = critical path) with none of the
+# generate()/DP-scheduling idle that inflates offline wall-clock. Use with
+# enforce-eager (events are illegal in CUDA-graph capture). Per-rank file.
+import atexit as _atexit_fw
+import os as _os_fw
+
+_fw_path: "str | None" = None
+_fw_ev0 = None
+_fw_ev1 = None
+_fw_acc: list = []  # (num_tokens, ms)
+_fw_n = 0
+
+
+def _fw_dump():
+    if not _fw_acc or not _fw_path:
+        return
+    import numpy as _np
+
+    _d = _os_fw.path.dirname(_fw_path)
+    if _d:
+        _os_fw.makedirs(_d, exist_ok=True)
+    try:
+        from vllm.distributed.parallel_state import get_ep_group
+
+        _r = get_ep_group().device_group.rank()
+    except Exception:
+        _r = 0
+    _p = (_fw_path[:-4] if _fw_path.endswith(".npz") else _fw_path) + f"_r{_r}.npz"
+    _a = _np.array(_fw_acc)
+    _np.savez(_p, num_tokens=_a[:, 0].astype(_np.int64), forward_ms=_a[:, 1])
+
 
 AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 # list when ubatching is enabled
@@ -3900,13 +3936,39 @@ class GPUModelRunner(
         Returns:
             Model output tensor
         """
-        return self.model(
+        global _fw_path, _fw_ev0, _fw_ev1, _fw_n
+        if _fw_path is None:
+            _fw_path = _os_fw.environ.get("VLLM_LOG_FORWARD", "")
+            if _fw_path:
+                _atexit_fw.register(_fw_dump)
+        _fw = bool(_fw_path) and not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if _fw:
+            if _fw_ev0 is None:
+                _fw_ev0 = torch.cuda.Event(enable_timing=True)
+                _fw_ev1 = torch.cuda.Event(enable_timing=True)
+            _nt = (
+                int(input_ids.shape[0])
+                if input_ids is not None
+                else (int(inputs_embeds.shape[0]) if inputs_embeds is not None else 0)
+            )
+            _fw_ev0.record()
+        _out = self.model(
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
             **model_kwargs,
         )
+        if _fw:
+            _fw_ev1.record()
+            _fw_ev1.synchronize()
+            _fw_acc.append((_nt, _fw_ev0.elapsed_time(_fw_ev1)))
+            _fw_n += 1
+            if _fw_n % 100 == 0:
+                _fw_dump()
+        return _out
 
     @staticmethod
     def _is_uniform_decode(
@@ -4251,6 +4313,17 @@ class GPUModelRunner(
                 scheduler_output,
                 num_scheduled_tokens_np,
             )
+
+            # MoEInf: capture this forward's token -> (prompt_id, position) before
+            # the model runs, so the recorder keys topk by token identity and the
+            # token oracle can look up the actual current batch's load.
+            if should_capture():
+                capture_batch_keys(
+                    req_ids,
+                    scheduler_output.num_scheduled_tokens,
+                    self.positions[:num_tokens_unpadded].cpu().numpy(),
+                    self.requests,
+                )
 
             cascade_attn_prefix_lens = None
             # Disable cascade attention when using microbatching (DBO)

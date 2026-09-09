@@ -6,10 +6,70 @@ from collections.abc import Callable
 import torch
 
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.distributed.eplb.token_recorder import get_token_recorder
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
 )
 from vllm.platforms import current_platform
+
+# MoEInf force-balance switch (measurement only): cached env reads.
+import os as _os
+
+from vllm.model_executor.layers.fused_moe import moeinf_instrument as _mi
+
+_FORCE_BALANCE: bool | None = None
+_FB_N: int | None = None
+_EP_R: int | None = None
+_FB_NPR: "list | None" = None
+
+
+def _force_balance() -> bool:
+    global _FORCE_BALANCE
+    if _FORCE_BALANCE is None:
+        _FORCE_BALANCE = _os.environ.get("VLLM_FORCE_BALANCE", "0") == "1"
+    return _FORCE_BALANCE
+
+
+def _fb_experts_per_rank() -> int:
+    """Active experts per EP rank under force-balance (VLLM_FORCE_BALANCE_N).
+    0 (default) => all experts on the rank (max spread); 1 => single hot expert
+    per rank; etc. Lets us sweep the GEMM-shape/padding axis at fixed per-rank
+    balance."""
+    global _FB_N
+    if _FB_N is None:
+        _FB_N = int(_os.environ.get("VLLM_FORCE_BALANCE_N", "0"))
+    return _FB_N
+
+
+def _ep_world_size() -> int:
+    global _EP_R
+    if _EP_R is None:
+        try:
+            from vllm.distributed.parallel_state import get_ep_group
+
+            _EP_R = max(1, get_ep_group().world_size)
+        except Exception:
+            _EP_R = 1
+    return _EP_R
+
+
+def _fb_n_per_rank(R: int, epr: int) -> list:
+    """Within-rank active-expert count for EACH of the R ranks. Set
+    VLLM_FORCE_BALANCE_N_PER_RANK="2 4 8 16" to give rank0 2 experts, rank1 4, ...
+    (all still token-balanced across ranks). If unset, falls back to a single
+    VLLM_FORCE_BALANCE_N for every rank (0 => all epr). Values clamped to
+    [1, epr]; the list is tiled/truncated to length R."""
+    global _FB_NPR
+    if _FB_NPR is None:
+        s = _os.environ.get("VLLM_FORCE_BALANCE_N_PER_RANK", "")
+        _FB_NPR = [int(x) for x in s.replace(",", " ").split()] if s else []
+    if _FB_NPR:
+        out = [_FB_NPR[r % len(_FB_NPR)] for r in range(R)]
+    else:
+        N = _fb_experts_per_rank()
+        out = [(epr if N <= 0 else N)] * R
+    return [max(1, min(v, epr)) for v in out]
+
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
@@ -295,6 +355,33 @@ class BaseRouter(FusedMoERouter):
         # Capture logical ids before EPLB mapping.
         if self.capture_fn is not None:
             self.capture_fn(topk_ids)
+
+        # MoEInf FORCE-BALANCE (measurement only): overwrite the learned routing so
+        # every EP rank gets EXACTLY equal activations (per-rank balance, straggler
+        # -> 1.0), spread round-robin over the first N experts of each rank
+        # (VLLM_FORCE_BALANCE_N; 0 => all E/R experts/rank). Output is garbage.
+        # Construction: activation i -> rank (i % R); within rank r the j-th of
+        # its activations goes round-robin over its first N_r experts.
+        if _force_balance():
+            n, k = topk_ids.shape
+            R = _ep_world_size()
+            epr = max(1, self.global_num_experts // R)
+            flat = torch.arange(n * k, device=topk_ids.device)
+            rank = flat % R
+            j = torch.div(flat, R, rounding_mode="floor")
+            Nr = torch.tensor(
+                _fb_n_per_rank(R, epr), device=flat.device, dtype=torch.long
+            )
+            within = j % Nr[rank]
+            topk_ids = (rank * epr + within).reshape(n, k).to(topk_ids.dtype)
+
+        # MoEInf per-token recorder: this layer's LOGICAL routing (pre-EPLB
+        # mapping, so it is placement-independent) keyed by token identity.
+        _trec = get_token_recorder()
+        if _trec is not None:
+            _trec.record_layer(self, topk_ids.detach().to("cpu").numpy())
+        # MoEInf route trace / run-average load (logical ids, EP rank 0).
+        _mi.record_routes(self, topk_ids)
 
         # Step 3: Apply EPLB mapping
         topk_ids = self._apply_eplb_mapping(topk_ids)
