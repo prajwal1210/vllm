@@ -21,6 +21,7 @@ _FORCE_BALANCE: bool | None = None
 _FB_N: int | None = None
 _EP_R: int | None = None
 _FB_NPR: "list | None" = None
+_FB_NR_CACHE: dict = {}
 
 
 def _force_balance() -> bool:
@@ -363,15 +364,23 @@ class BaseRouter(FusedMoERouter):
         # Construction: activation i -> rank (i % R); within rank r the j-th of
         # its activations goes round-robin over its first N_r experts.
         if _force_balance():
+            # Device-side only: NO per-layer host->device copies. (A per-layer
+            # torch.tensor(list, device=cuda) here is a synchronous copy that drains
+            # the GPU queue every MoE layer and made the "perfect balance" arm 2x
+            # SLOWER than contiguous on GB300, 2026-09-09.)
             n, k = topk_ids.shape
             R = _ep_world_size()
             epr = max(1, self.global_num_experts // R)
+            key = (R, epr, topk_ids.device)
+            Nr = _FB_NR_CACHE.get(key)
+            if Nr is None:
+                Nr = torch.tensor(
+                    _fb_n_per_rank(R, epr), device=topk_ids.device, dtype=torch.long
+                )
+                _FB_NR_CACHE[key] = Nr
             flat = torch.arange(n * k, device=topk_ids.device)
             rank = flat % R
             j = torch.div(flat, R, rounding_mode="floor")
-            Nr = torch.tensor(
-                _fb_n_per_rank(R, epr), device=flat.device, dtype=torch.long
-            )
             within = j % Nr[rank]
             topk_ids = (rank * epr + within).reshape(n, k).to(topk_ids.dtype)
 
