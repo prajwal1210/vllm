@@ -26,11 +26,14 @@ MoE layer. If we have 32 EP ranks, then each GPU will hold 288 / 32 = 9 local
 physical experts.
 """
 
+import os
 import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from time import perf_counter
 
+import numpy as np
 import torch
 from torch.distributed import ProcessGroup, all_reduce
 
@@ -49,14 +52,29 @@ from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 
 from .async_worker import start_async_worker
-from .eplb_communicator import EplbCommunicator, create_eplb_communicator
+from .dv_predictor import DefaultVectorLoadPredictor, get_dv_harness
+from .eplb_communicator import (
+    EplbCommunicator,
+    TorchDistNcclEplbCommunicator,
+    create_eplb_communicator,
+)
 from .eplb_utils import CpuGpuEvent
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, DefaultEplbPolicy
+from .policy import (
+    EPLB_POLICIES,
+    AbstractEplbPolicy,
+    DefaultEplbPolicy,
+    MinMoveEplbPolicy,
+)
+from .policy.min_move import _rebalance_layer_inplace
+from .predictor import LoadPredictor, OracleLoadPredictor, TokenOracleLoadPredictor
 from .rebalance_execute import (
     AsyncEplbLayerResult,
+    execute_move_plan,
     move_from_buffer,
+    plan_move,
     rearrange_expert_weights_inplace,
 )
+from .token_recorder import current_batch_keys
 
 logger = init_logger(__name__)
 
@@ -293,6 +311,136 @@ class EplbState:
             if self.cuda_device_index is None and torch.cuda.is_available():
                 self.cuda_device_index = torch.accelerator.current_device_index()
 
+        # ---- Proactive (predictor-driven) EPLB (MoEInf) ------------------
+        # Opt-in via env so the stock reactive path is untouched when off.
+        #   VLLM_PROACTIVE_EPLB=1            enable proactive rebalancing
+        #   VLLM_PROACTIVE_ORACLE_DUMP=...   .npz trace for the oracle predictor
+        #   VLLM_PROACTIVE_K=0               look-ahead depth (0 = whole next pass)
+        #   VLLM_PROACTIVE_INTERVAL=1        rebalance every N steps
+        # When on we drive placement from the predictor with MinMoveEplbPolicy
+        # and the existing (synchronous) mover, bypassing the reactive trigger.
+        self.proactive_enabled: bool = (
+            os.environ.get("VLLM_PROACTIVE_EPLB", "0") == "1"
+        )
+        # Mode: "whole_pass" = rearrange all layers between passes at eplb_step
+        # (graph-safe, coarse). "per_layer_sync" = L1: synchronous per-layer
+        # placement via forward pre-hooks before each MoE layer (eager only;
+        # tests the straggler benefit of the real per-layer design).
+        self.proactive_mode: str = os.environ.get(
+            "VLLM_PROACTIVE_MODE", "whole_pass"
+        )
+        self.proactive_dump: str | None = os.environ.get("VLLM_PROACTIVE_ORACLE_DUMP")
+        # Token-keyed oracle: a per-token routing table (token_recorder dump). When
+        # set, the predictor looks up the actual current batch's tokens -> exact
+        # per-layer load (batch-correct), and precompute is disabled (online).
+        self.proactive_token_oracle: str | None = os.environ.get(
+            "VLLM_PROACTIVE_TOKEN_ORACLE"
+        )
+        self.proactive_k: int = int(os.environ.get("VLLM_PROACTIVE_K", "0"))
+        self.proactive_interval: int = int(
+            os.environ.get("VLLM_PROACTIVE_INTERVAL", "1")
+        )
+        self.predictor: LoadPredictor | None = None
+        self.pass_counter: int = 0
+        # per_layer_sync bookkeeping
+        self._proactive_seen_layer0: bool = False
+        self._proactive_hooks_registered: bool = False
+        # Gate the actual weight movement to real serving steps. The mid-forward
+        # EP collective deadlocks during profile/dummy/warmup runs (those forwards
+        # don't expect an injected EP P2P), so we advance the pass counter on every
+        # forward (to stay aligned with the recorder's all-pass numbering) but only
+        # *move* once a real (non-dummy, non-profile) step has been seen.
+        self.proactive_active: bool = False
+        # L2 overlap (per_layer_overlap): a dedicated NCCL group for the move P2P
+        # (so it overlaps with the EP all-to-all instead of serializing on the same
+        # communicator), a side stream, ping-pong buffers, and the in-flight moves.
+        self._move_group = None
+        self._move_stream: torch.cuda.Stream | None = None
+        self._move_buffers: list[list[torch.Tensor]] = []
+        self._inflight: dict[int, dict | None] = {}
+        # Precompute (oracle only): all (pass, layer) placements computed once at
+        # setup, so the per-layer hook does no CPU MinMove and no GPU<->CPU syncs.
+        self._precompute: bool = os.environ.get("VLLM_PROACTIVE_PRECOMPUTE", "1") == "1"
+        # Only balance decode passes: prefill/mixed batches (token count above this)
+        # are volatile pass-to-pass, so per-pass moves thrash and inflate TTFT for
+        # no benefit. Such passes keep the previous (decode) placement -> no move.
+        self._decode_threshold: int = int(
+            os.environ.get("VLLM_PROACTIVE_DECODE_THRESHOLD", "256")
+        )
+        # Invert the gate for PREFILL balancing: default acts on SMALL passes
+        # (tok <= threshold = decode) and HOLDS large ones. With invert on it acts
+        # on LARGE passes (tok >= threshold = prefill) and skips small ones -- so
+        # async-scheduled 1-request (512-tok) forwards don't trigger wasted moves;
+        # only the big batched prefill forward gets re-placed.
+        self._gate_invert: bool = (
+            os.environ.get("VLLM_PROACTIVE_GATE_INVERT", "0") == "1"
+        )
+        # DP-aware mode (EP via data parallelism, e.g. DP2xTP4 -> EP8): the EP
+        # group spans replicas with different batches but one shared map, so
+        # (a) the predicted load is all-reduced across the EP group, and (b) the
+        # per-rank decode gate is DISABLED -- moving every step keeps all ranks on
+        # identical collective paths (no deadlock from one replica gating out
+        # while another moves). For measurement; per-step prefill moves are fine.
+        self._dp_aware: bool = os.environ.get("VLLM_PROACTIVE_DP_AWARE", "0") == "1"
+        # VLLM_PROACTIVE_PIPELINE=1 (DV predictor only): consume the harness's
+        # pinned host-side load predictions (produced VLLM_DV_K layers early)
+        # and run MinMove directly on numpy against a host placement mirror --
+        # no .cpu()/queue-drain on the critical path. Needs VLLM_DV_K >= 2 to
+        # actually hide the D2H (at k=1 the event wait degenerates to the old
+        # stall).
+        self._pipeline: bool = (
+            os.environ.get("VLLM_PROACTIVE_PIPELINE", "0") == "1"
+        )
+        # VLLM_PROACTIVE_SIDE_APPLY=1: run the buffer->weight copies and map
+        # updates on the side stream at ISSUE time (fully hidden movement);
+        # the target layer's pre-hook keeps only the event wait. Default off
+        # for A/B against the main-stream apply.
+        self._side_apply: bool = (
+            os.environ.get("VLLM_PROACTIVE_SIDE_APPLY", "0") == "1"
+        )
+        # Skip moves whose predicted max-rank-load gain is below this fraction
+        # of the mean rank load (0 = move whenever MinMove finds any swap).
+        self._min_gain: float = float(
+            os.environ.get("VLLM_PROACTIVE_MIN_GAIN", "0")
+        )
+        # VLLM_PROACTIVE_PLANNER_THREAD=1: run event-wait + MinMove + plan_move
+        # on a worker thread so the kernel-launch thread's per-layer footprint
+        # is a dict pop (per-layer host jitter was measured to stagger ranks
+        # into the combine all-reduce). CUDA/NCCL stays on the main thread.
+        self._planner_enabled: bool = (
+            os.environ.get("VLLM_PROACTIVE_PLANNER_THREAD", "0") == "1"
+        )
+        # VLLM_PROACTIVE_CE_MOVER=1: pull incoming experts straight from peer
+        # ranks' weights via cross-GPU copy-engine DMA (IPC-shared tensors)
+        # instead of SM-resident NCCL send/recv. Falls back to NCCL if IPC
+        # sharing is unavailable. Intra-node only.
+        self._ce_enabled: bool = (
+            os.environ.get("VLLM_PROACTIVE_CE_MOVER", "0") == "1"
+        )
+        self._ce_mover = None
+        self._planner: threading.Thread | None = None
+        self._plan_tasks = None
+        self._plan_evts: dict = {}
+        self._plans_ready: dict = {}
+        self._enq_seen: set = set()
+        # Cost profiling (VLLM_PROACTIVE_TIMING=1): per-call wall times for the
+        # CPU oracle/placement compute (predict + MinMove) and the GPU expert
+        # movement (P2P). Compared across EP4 (single-node NVLink) vs EP8 (cross-
+        # node Slingshot) to attribute the movement-overlap failure.
+        self._timing: bool = os.environ.get("VLLM_PROACTIVE_TIMING", "0") == "1"
+        self._t_cpu_ms: list[float] = []   # predict + policy.rebalance (numpy)
+        self._t_move_ms: list[float] = []  # GPU P2P expert weight movement
+        self._t_log_every: int = 200
+        self._precomp_np = None  # [P, L, num_replicas] int64 (CPU, for move indices)
+        self._precomp_gpu = None  # [P, L, num_replicas] (GPU, for map update)
+        self._current_np = None  # [L, num_replicas] actual applied placement (CPU)
+        self._precomp_plans = None  # [P][L] MovePlan|None (precomputed send/recv plan)
+        self._contig_np = None  # contiguous map (assumed-old for pass 0 plans)
+
+        # v0.27.1: P2P goes through EplbCommunicator; one per stream (see
+        # _setup_proactive_overlap).
+        self._move_comm = None
+
     @staticmethod
     def build_initial_global_physical_to_logical_map(
         num_routed_experts: int,
@@ -449,6 +597,111 @@ class EplbState:
         self.policy = EPLB_POLICIES[policy_type]
         logger.debug("Selected EPLB policy: %s", policy_type)
 
+        # Proactive mode: movement-bounded policy + load predictor (built once,
+        # on first model). Each rank loads the same global oracle, so all ranks
+        # compute an identical placement and the collective mover stays in step.
+        if self.proactive_enabled and self.predictor is None:
+            self.policy = MinMoveEplbPolicy
+            if os.environ.get("VLLM_PROACTIVE_PREDICTOR") == "dv":
+                # Real online default-vector predictor (replaces the oracle). Its
+                # predicted load is produced GPU-resident during the forward by the
+                # harness wired in the model; no precompute (online).
+                harness = get_dv_harness()
+                if harness is None:
+                    raise RuntimeError(
+                        "VLLM_PROACTIVE_PREDICTOR=dv requires VLLM_DV_PREDICT=1 "
+                        "(+ VLLM_DV_BUFF_DIR) so the model wires the predictor."
+                    )
+                # The harness only produces layer i+1 predictions during the
+                # forward (hop 1). K>1 would silently read the PREVIOUS
+                # forward's prediction for layer+K -- refuse loudly.
+                if self.proactive_k != 1:
+                    raise RuntimeError(
+                        f"VLLM_PROACTIVE_PREDICTOR=dv supports only "
+                        f"VLLM_PROACTIVE_K=1 (wired hop depth); got "
+                        f"K={self.proactive_k}. Multi-hop prediction is not "
+                        f"wired into the live path yet."
+                    )
+                # Under DP each replica sees a different batch -> different
+                # predictions -> divergent placements on the SHARED map ->
+                # collective mover deadlock. _dp_aware all-reduces the load.
+                if (self.parallel_config.data_parallel_size > 1
+                        and not self._dp_aware):
+                    raise RuntimeError(
+                        "VLLM_PROACTIVE_PREDICTOR=dv with data_parallel_size>1 "
+                        "requires VLLM_PROACTIVE_DP_AWARE=1 (per-rank content "
+                        "predictions diverge -> mover deadlock)."
+                    )
+                # Pipelined + DP: the DP load all-reduce happens in the
+                # harness's stash path (_stash_host, _dp_reduce) since the
+                # pipelined branch bypasses _compute_placement.
+                self.predictor = DefaultVectorLoadPredictor(
+                    harness,
+                    num_moe_layers=model.num_moe_layers,
+                    num_logical_experts=model.num_logical_experts,
+                    device=self.device,
+                )
+                self._precompute = False
+                logger.info(
+                    "Proactive EPLB: DEFAULT-VECTOR predictor (online), "
+                    "policy=MinMove, mode=%s, k=%d",
+                    self.proactive_mode,
+                    self.proactive_k,
+                )
+            elif self.proactive_token_oracle:
+                # Batch-correct token-keyed oracle (online -> no precompute).
+                # RANK-AWARE table: under DP each replica processes a DIFFERENT
+                # batch, so a rank must load ITS OWN rank's recorded table (the
+                # one holding the prompts its replica saw). The env path ends in
+                # rank0.npz; rewrite to this EP rank. TP ranks within a replica
+                # share identical tokens, so their tables match -- harmless for
+                # the single-replica (pure-TP) case where all ranks are rank-equal.
+                # Match the recorder's rank numbering (device_group.rank()).
+                ep_rank = get_ep_group().device_group.rank()
+                oracle_path = self.proactive_token_oracle.replace(
+                    "rank0.npz", f"rank{ep_rank}.npz"
+                )
+                self.predictor = TokenOracleLoadPredictor(
+                    oracle_path,
+                    num_layers=model.num_moe_layers,
+                    num_logical=model.num_logical_experts,
+                )
+                self._precompute = False
+                logger.info(
+                    "Proactive EPLB: TOKEN oracle (%s), policy=MinMove, mode=%s, "
+                    "k=%d, dp_aware=%s (%d tokens in table)",
+                    oracle_path,
+                    self.proactive_mode,
+                    self.proactive_k,
+                    self._dp_aware,
+                    len(self.predictor._table),
+                )
+            else:
+                if not self.proactive_dump:
+                    raise RuntimeError(
+                        "VLLM_PROACTIVE_EPLB=1 requires VLLM_PROACTIVE_ORACLE_DUMP"
+                    )
+                self.predictor = OracleLoadPredictor.from_dump(
+                    self.proactive_dump,
+                    num_layers=model.num_moe_layers,
+                    device="cpu",
+                )
+                logger.info(
+                    "Proactive EPLB on: policy=MinMove, mode=%s, oracle=%s "
+                    "(passes=%d, layers=%d, experts=%d), k=%d, interval=%d",
+                    self.proactive_mode,
+                    self.proactive_dump,
+                    self.predictor.num_passes,
+                    self.predictor.num_moe_layers,
+                    self.predictor.num_logical_experts,
+                    self.proactive_k,
+                    self.proactive_interval,
+                )
+            if self.proactive_mode in ("per_layer_sync", "per_layer_overlap"):
+                self._register_proactive_layer_hooks(model)
+            # NOTE: overlap buffers need model.expert_weights, which is only
+            # populated by model.set_eplb_state() below -> set up overlap after it.
+
         # num_ubatches is 0 when DBO is disabled.
         num_ubatches = max(1, self.parallel_config.num_ubatches)
         num_unpadded_tokens_tensors = [
@@ -491,6 +744,13 @@ class EplbState:
         )
         self.model_states[model_config.compute_hash()] = model_state
         self.num_valid_physical_experts = model.num_physical_experts
+
+        # MoEInf: static-balance baseline (needs the communicator/buffers above).
+        self._apply_static_balance_map(model_state)
+        # Overlap setup needs model.expert_weights (populated by set_eplb_state
+        # above). Done once, on the first model.
+        if self.proactive_mode == "per_layer_overlap" and self._move_group is None:
+            self._setup_proactive_overlap(model)
 
     def prepare_forward(
         self,
@@ -594,16 +854,34 @@ class EplbState:
                 avg_tokens, max_tokens = tokens_tensors
                 balancedness = avg_tokens / max_tokens if max_tokens > 0 else 0.0
 
+                # TRUE per-layer straggler (max_rank / mean_rank, averaged over
+                # layers) computed from the SAME measured load -- the metric the
+                # proactive controller targets. This is the apples-to-apples
+                # number for static vs proactive (the aggregate `balancedness`
+                # above takes Σ_r max_l, which conflates layers).
+                _ntr = num_tokens_per_rank.float()  # (num_moe_layers, num_ranks)
+                _mean_r = _ntr.mean(dim=1)
+                _max_r = _ntr.max(dim=1).values
+                _valid = _mean_r > 0
+                _perlayer_strag = (
+                    (_max_r[_valid] / _mean_r[_valid]).mean().item()
+                    if _valid.any() else 0.0
+                )
+                _tot_tokens = float(_ntr.sum().item())
+
                 if ep_group.rank() == 0:
                     logger.info(
                         "EPLB step: %d for model %s: avg_tokens=%.2f, "
-                        "max_tokens=%d, balancedness=%.4f, "
+                        "max_tokens=%d, balancedness=%.4f, perlayer_strag=%.4f, "
+                        "tot_tokens=%.0f, "
                         "steps until the next rearrangement: %d",
                         self.expert_rearrangement_step,
                         eplb_model_state.model_name,
                         avg_tokens,
                         max_tokens,
                         balancedness,
+                        _perlayer_strag,
+                        _tot_tokens,
                         self.expert_rearrangement_step_interval
                         - self.expert_rearrangement_step,
                     )
@@ -642,6 +920,34 @@ class EplbState:
                         model_state=eplb_model_state,
                         ep_rank=ep_group.rank(),
                     )
+
+        # Proactive (predictor-driven) path supersedes the reactive trigger:
+        # every `proactive_interval` real steps, place experts for the upcoming
+        # pass from the predictor's load via the synchronous mover.
+        if self.proactive_enabled:
+            # per_layer_sync places experts in the MoE forward pre-hooks; here we
+            # only keep the balancedness logging (above) and skip the reactive
+            # trigger. A real (non-dummy, non-profile) step having run means the
+            # next forward's hooks may safely move weights. whole_pass rearranges
+            # all layers between passes.
+            if (
+                self.proactive_mode in ("per_layer_sync", "per_layer_overlap")
+                and not is_dummy
+            ):
+                self.proactive_active = True
+            if (
+                self.proactive_mode == "whole_pass"
+                and not is_dummy
+                and self.predictor is not None
+                and self.expert_rearrangement_step >= self.proactive_interval
+            ):
+                self.expert_rearrangement_step = 0
+                self._proactive_rearrange()
+            # Keep load recording ON: with a huge step_interval upstream would
+            # gate it off and perlayer_strag would read 0.
+            if self.should_record_tensor is not None:
+                self.should_record_tensor.fill_(True)
+            return
 
         if self.expert_rearrangement_step >= self.expert_rearrangement_step_interval:
             if self.is_async and any(
@@ -718,6 +1024,751 @@ class EplbState:
             if ls is not None:
                 ls.should_record_tensor = self.should_record_tensor
                 ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
+
+    def _proactive_rearrange(self) -> None:
+        """Rebalance from predicted load (proactive EPLB).
+
+        Queries the predictor for each model's per-layer logical load for the
+        upcoming pass and calls ``_rearrange_from_logical_load`` -- which
+        skips the trailing-window computation and runs the (MinMove) policy +
+        synchronous mover + map update directly on the supplied load. Every EP
+        rank passes the identical global oracle load, so placements match and
+        the collective weight movement stays in lock-step.
+        """
+        assert self.predictor is not None
+        loads: list[torch.Tensor] = []
+        for eplb_model_state in self.model_states.values():
+            device = eplb_model_state.expert_load_window.device
+            pred = self.predictor.predict_pass(self.pass_counter, self.proactive_k)
+            loads.append(pred.to(device=device))
+        self.pass_counter += 1
+        self._rearrange_from_logical_load(loads)
+
+    def _register_proactive_layer_hooks(self, model: MixtureOfExperts) -> None:
+        """Attach a forward pre-hook to each MoE layer so its experts are placed
+        for the predicted load *before* it routes/computes (L1, eager only --
+        pre-hooks do not run inside a captured CUDA graph)."""
+        if self._proactive_hooks_registered:
+            return
+        moe_layers = list(model.moe_layers)
+
+        def make_hook(idx: int):
+            def _pre_hook(_module, _args, _kwargs):
+                # Live per-forward token count from the MoE input (any tensor
+                # arg has shape [num_tokens, ...]) -- the decode/prefill gate
+                # must not depend on the token recorder being enabled.
+                num_tokens = None
+                for a in list(_args) + list(_kwargs.values()):
+                    if isinstance(a, torch.Tensor) and a.dim() >= 2:
+                        num_tokens = a.shape[0]
+                        break
+                self._proactive_layer_hook(idx, num_tokens)
+                return None
+
+            return _pre_hook
+
+        for layer_idx, module in enumerate(moe_layers):
+            module.register_forward_pre_hook(make_hook(layer_idx), with_kwargs=True)
+        self._proactive_hooks_registered = True
+        logger.info(
+            "Registered proactive per-layer hooks on %d MoE layers", len(moe_layers)
+        )
+
+    def _setup_proactive_overlap(self, model: MixtureOfExperts) -> None:
+        """Create the dedicated move communicator, side stream and ping-pong
+        buffers for overlapped per-layer movement (k>=1)."""
+        ep_ranks = torch.distributed.get_process_group_ranks(
+            get_ep_group().device_group
+        )
+        # A separate NCCL communicator for the move P2P lets it run concurrently
+        # with the EP collectives (same ranks, different communicator) instead of
+        # serializing. v0.27.1 already creates such a group for EPLB
+        # (get_eplb_group()); VLLM_PROACTIVE_NEW_GROUP=1 creates a fresh one.
+        if os.environ.get("VLLM_PROACTIVE_NEW_GROUP", "0") == "1":
+            self._move_group = torch.distributed.new_group(
+                ranks=ep_ranks, backend="nccl"
+            )
+        else:
+            self._move_group = get_eplb_group().device_group
+        self._move_stream = torch.cuda.Stream(device=self.device)
+        self._move_comm = TorchDistNcclEplbCommunicator(
+            self._move_group, cuda_stream=self._move_stream
+        )
+        first = list(model.expert_weights[0])
+        # Need >= k+1 buffers: a move issued at layer i lives until applied at
+        # layer i+k, so up to k+1 moves are in flight. With only 2 buffers, moves
+        # k apart alias the same buffer (target%2) and serialize -> exposed move.
+        # ~1.6GB/buffer (a full layer's local experts), so allow an env cap.
+        _nbuf = int(os.environ.get("VLLM_PROACTIVE_NBUF",
+                                   str(max(2, self.proactive_k + 1))))
+        self._move_buffers = [
+            [torch.empty_like(w) for w in first] for _ in range(_nbuf)
+        ]
+        self._inflight = {}
+        logger.info(
+            "Proactive overlap ready: move group ranks=%s, side stream, %d buffers (k=%d)",
+            ep_ranks, _nbuf, self.proactive_k,
+        )
+        if self._pipeline:
+            # Host placement mirror, needed by _planner_task from either
+            # thread (initial physical map is contiguous, no redundancy).
+            if self._current_np is None:
+                self._current_np = np.tile(
+                    np.arange(model.num_physical_experts, dtype=np.int64),
+                    (model.num_moe_layers, 1),
+                )
+            if self._ce_enabled:
+                from .rebalance_execute import CEMover
+
+                self._ce_mover = CEMover.setup(
+                    list(model.expert_weights),
+                    get_ep_group().device_group,
+                )
+            if self._planner_enabled:
+                import queue as _queue
+
+                self._plan_tasks = _queue.Queue()
+                self._plan_evts = {}
+                self._plans_ready = {}
+                self._enq_seen = set()
+                self._planner = threading.Thread(
+                    target=self._planner_loop, daemon=True,
+                    name="eplb-planner",
+                )
+                self._planner.start()
+                logger.info("Proactive planner worker thread started")
+        if self._precompute and hasattr(self.predictor, "_L"):
+            self._precompute_oracle_placements(model)
+
+    def _precompute_oracle_placements(self, model: MixtureOfExperts) -> None:
+        """Evolve the MinMove placement over every gold pass once, so the per-layer
+        hook only looks up a precomputed map (no CPU MinMove / GPU<->CPU sync on the
+        critical path). Each rank computes the identical sequence."""
+        ep_group = get_ep_group().device_group
+        num_replicas = model.num_physical_experts
+        num_groups = model.num_expert_groups
+        num_nodes = get_node_count()
+        num_ranks = ep_group.size()
+        if num_groups % num_nodes != 0:
+            num_nodes = 1
+        num_layers = model.num_moe_layers
+        loads = self.predictor._L.numpy()  # [P, num_layers, num_logical]
+        n_pass = loads.shape[0]
+        # Per-pass token count: only rebalance decode passes; prefill/mixed passes
+        # keep the previous placement (no move) to avoid TTFT-thrashing.
+        tok = getattr(self.predictor, "_tok", None)
+        contig = np.arange(num_replicas, dtype=np.int64)
+        precomp = np.empty((n_pass, num_layers, num_replicas), dtype=np.int64)
+        cur = np.tile(contig, (num_layers, 1))  # [num_layers, num_replicas]
+        n_decode = 0
+        for p in range(n_pass):
+            is_decode = tok is None or (
+                int(tok[p]) >= self._decode_threshold if self._gate_invert
+                else int(tok[p]) <= self._decode_threshold
+            )
+            if is_decode:
+                weight = torch.from_numpy(loads[p])  # [num_layers, num_logical]
+                old = torch.from_numpy(cur)  # [num_layers, num_replicas]
+                new_phy2log = self.policy.rebalance_experts(
+                    weight, num_replicas, num_groups, num_nodes, num_ranks, old
+                )
+                cur = new_phy2log.numpy()
+                n_decode += 1
+            # prefill/mixed pass: cur unchanged -> precomp[p] == precomp[p-1] -> no move
+            precomp[p] = cur
+        self._precomp_np = precomp
+        self._precomp_gpu = torch.from_numpy(precomp).to(self.device)
+        self._current_np = np.tile(contig, (num_layers, 1))
+        self._contig_np = contig
+        logger.info(
+            "Precomputed oracle placements: %d passes (%d decode rebalanced, "
+            "%d prefill/mixed held) x %d layers (%.0f MB on GPU)",
+            n_pass,
+            n_decode,
+            n_pass - n_decode,
+            num_layers,
+            self._precomp_gpu.element_size() * self._precomp_gpu.nelement() / 1e6,
+        )
+
+        # Precompute the send/recv plan for each (pass, layer) transition so the
+        # per-layer hook does no numpy planning either. plan[p][l] assumes old =
+        # precomp[p-1, l] (or contiguous for p=0); the runtime verifies the actual
+        # old matches and falls back to plan_move otherwise (e.g. first active pass
+        # / trace wrap).
+        num_local = model.num_local_physical_experts
+        n_moves = 0
+        plans: list = [[None] * num_layers for _ in range(n_pass)]
+        for p in range(n_pass):
+            for l in range(num_layers):
+                old_l = contig if p == 0 else precomp[p - 1, l]
+                new_l = precomp[p, l]
+                if np.array_equal(old_l, new_l):
+                    continue
+                plans[p][l] = plan_move(num_local, old_l, new_l, ep_group.rank())
+                n_moves += 1
+        self._precomp_plans = plans
+        logger.info(
+            "Precomputed %d move plans (%d (pass,layer) transitions changed)",
+            n_moves,
+            n_moves,
+        )
+
+    def _update_layer_maps_gpu(self, model_state, layer: int, phy2log_row) -> None:
+        """In-place per-layer map update from a physical_to_logical row, entirely on
+        GPU (no CPU sync). Valid for the no-redundancy case (1 replica/expert)."""
+        device = model_state.physical_to_logical_map.device
+        row = phy2log_row.to(device)
+        model_state.physical_to_logical_map[layer].copy_(row)
+        l2p = model_state.logical_to_physical_map[layer]
+        l2p.fill_(-1)
+        slots = torch.arange(row.shape[0], device=device, dtype=l2p.dtype)
+        # no-redundancy: logical row[s] lives at physical slot s -> l2p[row[s],0]=s
+        l2p[row.long(), 0] = slots
+        model_state.logical_replica_count[layer].fill_(1)
+
+    def _proactive_layer_hook(
+        self, layer_idx: int, num_tokens: int | None = None
+    ) -> None:
+        """Per-layer pre-hook dispatch: advance the (recorder-aligned) pass
+        counter, gate on real serving, then place/move per mode."""
+        if self.predictor is None or not self.model_states:
+            return
+        # Pass boundary: each forward starts at layer 0 (mirrors the recorder's
+        # pass numbering, so pass_counter aligns with the gold dump). Advance on
+        # EVERY forward -- including profile/dummy -- even though we only *move* on
+        # real serving steps.
+        if layer_idx == 0:
+            if self._proactive_seen_layer0:
+                # DBG: total experts moved across all layers of the forward just
+                # finished (distinguishes "moved nothing" from "I only sampled
+                # quiet layers"). Cheap: nmoved is already host-side.
+                logger.info(
+                    "PROACTIVE fwd %d: total experts moved = %d, CPU place = %.1f ms",
+                    self.pass_counter, getattr(self, "_fwd_moved", 0),
+                    getattr(self, "_fwd_cpu_ms", 0.0))
+                self._fwd_moved = 0
+                self._fwd_cpu_ms = 0.0
+                self.pass_counter += 1
+            else:
+                self._proactive_seen_layer0 = True
+                self.pass_counter = 0
+            # No in-flight move crosses a pass boundary. Side-apply entries have
+            # ALREADY copied weights on the side stream, so they must be FLUSHED
+            # (event-waited + MAP flipped + host mirror updated), never dropped
+            # -- dropping would leave moved weights under the old map (silently
+            # wrong routing). Identical on every rank -> consistent.
+            for _t, _st in self._inflight.items():
+                if _st and _st.get("weights_applied"):
+                    torch.cuda.current_stream().wait_event(_st["event"])
+                    _ms = next(iter(self.model_states.values()))
+                    self._update_layer_maps_gpu(_ms, _t, _st["new_phy2log_gpu"])
+                    if self._current_np is not None:
+                        self._current_np[_t] = _st["new_np"]
+            self._inflight.clear()
+            # Planner-thread bookkeeping: results/events keyed by the old pass
+            # are dead (the worker discards stale tasks); reset for the new
+            # forward.
+            if self._planner is not None:
+                self._plan_evts.clear()
+                self._plans_ready.clear()
+                self._enq_seen.clear()
+        # Skip movement (the mid-forward EP collective) until real serving begins,
+        # to avoid deadlocking profile/dummy forwards.
+        if not self.proactive_active:
+            return
+        # Decode/prefill gate: skip the pass-regime we're not balancing (their
+        # load is volatile so moving thrashes for no benefit). Token count comes
+        # from the hook's live MoE input; fall back to the token recorder's batch
+        # keys only when the hook could not see a tensor. (Previously this gate
+        # depended on the recorder being enabled -- silently inert otherwise.)
+        # Per-rank gate. DISABLED under DP: replicas have independent batch
+        # compositions, so a per-rank gate would let one replica skip the move
+        # while another runs the all-reduce/move collectives -> deadlock. With it
+        # off, every rank moves every step (collective-consistent).
+        if not self._dp_aware:
+            if num_tokens is None:
+                cur_pid, _ = current_batch_keys()
+                num_tokens = len(cur_pid) if cur_pid is not None else None
+            if num_tokens is not None and (
+                num_tokens < self._decode_threshold if self._gate_invert
+                else num_tokens > self._decode_threshold
+            ):
+                return
+        if self.proactive_mode == "per_layer_overlap":
+            # Planner thread: enqueue planning for targets whose predictions
+            # were produced THIS forward (t <= layer_idx + hop + stride - 1;
+            # older keys in pred_host are stale) and whose issue is >= 2 hooks
+            # away, so the worker's result is ready when the pop happens.
+            if self._planner is not None:
+                h = getattr(self.predictor, "harness", None)
+                if h is not None:
+                    hi = layer_idx + h.k + getattr(h, "stride", 1) - 1
+                    for t in list(h.pred_host.keys()):
+                        if (layer_idx + 2 <= t <= hi
+                                and t not in self._enq_seen):
+                            self._enq_seen.add(t)
+                            key = (self.pass_counter, t)
+                            self._plan_evts[key] = threading.Event()
+                            self._plan_tasks.put(key)
+            # Apply the move issued k layers ago for THIS layer, then issue the
+            # move for layer (idx + k) on the side stream to overlap with compute.
+            self._apply_move(layer_idx)
+            num_layers = next(iter(self.model_states.values())).model.num_moe_layers
+            target = layer_idx + self.proactive_k
+            if target < num_layers:
+                self._issue_move(layer_idx, target)
+        else:  # per_layer_sync
+            self._place_layer_sync(layer_idx)
+
+    def _compute_placement(self, model_state, source_layer: int, target_layer: int,
+                           return_pred: bool = False):
+        """Predict target_layer's load (from source_layer; k = target - source)
+        and compute its new physical placement via the policy. Returns
+        (new_phy2log [1, num_replicas] CPU, old_np, new_np)."""
+        model = model_state.model
+        ep_group = get_ep_group().device_group
+        num_replicas = model.num_physical_experts
+        num_groups = model.num_expert_groups
+        num_nodes = get_node_count()
+        num_ranks = ep_group.size()
+        if num_groups % num_nodes != 0:
+            num_nodes = 1
+        device = model_state.physical_to_logical_map.device
+        k = target_layer - source_layer
+        _t0 = perf_counter() if self._timing else 0.0
+        pred = self.predictor.predict(self.pass_counter, source_layer, k)
+        weight = pred.reshape(1, -1).to(device)
+        # DP-aware load aggregation: under data parallelism the EP group spans
+        # multiple DP replicas, each with a DIFFERENT batch, but they share ONE
+        # physical expert map. Sum the predicted load across the whole EP group
+        # so every rank computes an IDENTICAL placement (else replicas diverge on
+        # a shared map). TP ranks within a replica hold the same batch, adding a
+        # uniform factor that does not change packing -- so this is a no-op for
+        # the single-replica (pure-TP) case. Collective: ALL ranks must reach it,
+        # which is why the DP decode gate (below) is collective-consistent.
+        if num_ranks > 1 and self._dp_aware:
+            torch.distributed.all_reduce(weight, group=ep_group)
+        old_row = model_state.physical_to_logical_map[
+            target_layer : target_layer + 1
+        ].cpu()
+        # v0.27.1 policies take CPU tensors and return only phy2log (CPU).
+        new_phy2log = self.policy.rebalance_experts(
+            weight.cpu(), num_replicas, num_groups, num_nodes, num_ranks, old_row
+        )
+        old_np = old_row[0].numpy()
+        new_np = new_phy2log[0].numpy()
+        if self._timing:
+            # predict + DP all-reduce (if any) + policy + .cpu() = full oracle/
+            # placement compute cost for this layer.
+            dt = (perf_counter() - _t0) * 1e3
+            self._t_cpu_ms.append(dt)
+            self._fwd_cpu_ms = getattr(self, "_fwd_cpu_ms", 0.0) + dt
+        if return_pred:
+            return new_phy2log, old_np, new_np, pred
+        return new_phy2log, old_np, new_np
+
+    def _update_layer_maps(self, model_state, layer, new_phy2log) -> None:
+        """In-place update of one layer's maps from a CPU phy2log row (routing
+        follows). Sync path only; the overlap path uses _update_layer_maps_gpu."""
+        _commit_eplb_maps_for_layer(model_state, new_phy2log[0], layer)
+
+    def _place_layer_sync(self, layer_idx: int) -> None:
+        """Synchronous per-layer placement (L1). The move is enqueued on the
+        default stream before the layer's compute, so FIFO ordering guarantees
+        the new weights/map are in place when it routes and runs."""
+        model_state = next(iter(self.model_states.values()))
+        ep_group = get_ep_group().device_group
+        num_local = model_state.model.num_local_physical_experts
+        new_phy2log, old_np, new_np = self._compute_placement(
+            model_state, layer_idx, layer_idx
+        )
+        if (old_np == new_np).all():
+            return
+        expert_weights = model_state.model.expert_weights[layer_idx]
+        buffers = model_state.expert_buffer
+        # Time the GPU P2P expert movement (default stream). enable_timing events
+        # bracket the whole buffer-out + buffer-in transfer; sync to read elapsed.
+        _ev0 = _ev1 = None
+        if self._timing:
+            _ev0 = torch.cuda.Event(enable_timing=True)
+            _ev1 = torch.cuda.Event(enable_timing=True)
+            _ev0.record()
+        plan = plan_move(num_local, old_np, new_np, ep_group.rank())
+        meta = execute_move_plan(
+            plan, expert_weights, buffers, model_state.communicator, layer_idx
+        )
+        move_from_buffer(
+            expert_weights=expert_weights,
+            expert_weights_buffers=buffers,
+            transfer_metadata=meta,
+            new_indices=new_np,
+            ep_rank=ep_group.rank(),
+        )
+        if self._timing:
+            _ev1.record()
+            _ev1.synchronize()
+            self._t_move_ms.append(_ev0.elapsed_time(_ev1))
+            self._maybe_log_timing()
+        self._update_layer_maps(model_state, layer_idx, new_phy2log)
+
+    def _maybe_log_timing(self) -> None:
+        """Emit aggregate proactive-cost stats (rank 0) every _t_log_every moves,
+        then reset the windows. CPU = oracle predict + MinMove placement; MOVE =
+        GPU P2P expert-weight transfer (NVLink intra-node vs Slingshot cross)."""
+        if len(self._t_move_ms) < self._t_log_every:
+            return
+        try:
+            if get_ep_group().device_group.rank() != 0:
+                self._t_cpu_ms.clear(); self._t_move_ms.clear()
+                return
+        except Exception:
+            pass
+
+        def stats(xs):
+            if not xs:
+                return (0.0, 0.0, 0.0, 0)
+            s = sorted(xs)
+            n = len(s)
+            mean = sum(s) / n
+            p50 = s[n // 2]
+            p99 = s[min(n - 1, int(n * 0.99))]
+            return (mean, p50, p99, n)
+
+        cm, cp50, cp99, cn = stats(self._t_cpu_ms)
+        mm, mp50, mp99, mn = stats(self._t_move_ms)
+        logger.info(
+            "PROACTIVE TIMING (per layer-move): CPU oracle+place mean=%.3f p50=%.3f "
+            "p99=%.3f ms (n=%d) | GPU move mean=%.3f p50=%.3f p99=%.3f ms (n=%d)",
+            cm, cp50, cp99, cn, mm, mp50, mp99, mn,
+        )
+        self._t_cpu_ms.clear()
+        self._t_move_ms.clear()
+
+    def _planner_task(self, target_layer: int):
+        """Plan target_layer's move from the harness's pinned prediction: event
+        wait + MinMove + gain check + plan_move. Pure host work, no CUDA/NCCL
+        calls -- safe to run on the planner worker thread OR inline. Returns
+        None (no move) or (new_np, plan, moved_count)."""
+        ent = self.predictor.harness.pred_host.get(target_layer)
+        if ent is None:  # first k-1 layers of a forward: no prediction
+            return None
+        _t0 = perf_counter()
+        buf, ev = ent
+        ev.synchronize()  # free on the worker; ~0 inline (2 layers of slack)
+        load_np = buf.numpy()  # pinned -> zero-copy view
+        old_np = self._current_np[target_layer]
+        new_np = old_np.copy()
+        _rebalance_layer_inplace(
+            new_np, load_np, self._move_group.size(),
+            MinMoveEplbPolicy.tol, 2 * new_np.shape[0],
+        )
+        if (old_np == new_np).all():
+            return None
+        # Movement budgeting (VLLM_PROACTIVE_MIN_GAIN=f): skip the move if the
+        # predicted max-rank-load improvement is below f * mean rank load --
+        # every move staggers the participating rank pair. Rank-consistent:
+        # identical load_np/old_np on every rank -> identical decision.
+        if self._min_gain > 0:
+            nr = self._move_group.size()
+            old_max = load_np[old_np].reshape(nr, -1).sum(1).max()
+            new_max = load_np[new_np].reshape(nr, -1).sum(1).max()
+            if (old_max - new_max) < self._min_gain * load_np.sum() / nr:
+                self._fwd_skipped = getattr(self, "_fwd_skipped", 0) + 1
+                return None
+        model_state = next(iter(self.model_states.values()))
+        num_local = model_state.model.num_local_physical_experts
+        plan = plan_move(num_local, old_np, new_np, self._move_group.rank())
+        dt = (perf_counter() - _t0) * 1e3
+        self._fwd_cpu_ms = getattr(self, "_fwd_cpu_ms", 0.0) + dt
+        if self._timing:
+            self._t_cpu_ms.append(dt)
+        return new_np, plan, int((old_np != new_np).sum())
+
+    def _planner_loop(self) -> None:
+        """Planner worker (VLLM_PROACTIVE_PLANNER_THREAD=1): pulls (pass,
+        target) tasks in fixed layer order, does the blocking event wait +
+        numpy planning OFF the kernel-launch thread, publishes results. All
+        CUDA/NCCL enqueueing stays on the main thread."""
+        while True:
+            key = self._plan_tasks.get()
+            if key is None:
+                return
+            pass_id, target = key
+            if pass_id != self.pass_counter:  # stale forward: discard
+                evt = self._plan_evts.get(key)
+                if evt is not None:
+                    evt.set()
+                continue
+            try:
+                res = self._planner_task(target)
+            except Exception:
+                logger.exception("planner task failed (L%d)", target)
+                res = None
+            self._plans_ready[key] = res
+            evt = self._plan_evts.get(key)
+            if evt is not None:
+                evt.set()
+
+    def _issue_move(self, source_layer: int, target_layer: int) -> None:
+        """Issue target_layer's move on the side stream (overlaps with the compute
+        of layers source_layer..target_layer); applied at target_layer.
+
+        With precomputed oracle placements this does NO CPU MinMove and NO
+        GPU<->CPU sync: the target map is a precomputed numpy row (for the move
+        indices) plus a precomputed GPU row (for the map update)."""
+        model_state = next(iter(self.model_states.values()))
+        num_local = model_state.model.num_local_physical_experts
+        if self._pipeline and hasattr(self.predictor, "harness"):
+            # PIPELINED DV path (VLLM_PROACTIVE_PIPELINE=1): zero GPU syncs on
+            # the critical path. With the PLANNER THREAD the launch thread only
+            # pops a ready plan here (the worker did the event wait + numpy);
+            # otherwise it plans inline.
+            if self._planner is not None:
+                key = (self.pass_counter, target_layer)
+                evt = self._plan_evts.get(key)
+                if evt is not None:
+                    evt.wait(0.1)  # normally already set (2 layers of slack)
+                    res = self._plans_ready.pop(key, None)
+                else:
+                    # not enqueued (first layers of a forward): plan inline
+                    res = self._planner_task(target_layer)
+            else:
+                res = self._planner_task(target_layer)
+            if res is None:
+                self._inflight[target_layer] = None
+                return
+            new_np, plan, nmoved = res
+            self._fwd_moved = getattr(self, "_fwd_moved", 0) + nmoved
+            # H2D of the tiny new map row is async; consumed by _apply_move.
+            new_phy2log_gpu = torch.from_numpy(new_np).to(
+                self.device, non_blocking=True
+            )
+        elif self._precomp_np is not None:
+            p = self.pass_counter % self._precomp_np.shape[0]
+            new_np = self._precomp_np[p, target_layer]
+            old_np = self._current_np[target_layer]
+            new_phy2log_gpu = self._precomp_gpu[p, target_layer]
+            # Use the precomputed plan if the actual current map matches the old it
+            # was built from (precomp[p-1], or contiguous for p=0); else re-plan.
+            plan = None
+            if self._precomp_plans is not None:
+                expected_old = (
+                    self._contig_np if p == 0 else self._precomp_np[p - 1, target_layer]
+                )
+                if np.array_equal(old_np, expected_old):
+                    plan = self._precomp_plans[p][target_layer]
+            if plan is None:
+                if np.array_equal(old_np, new_np):
+                    self._inflight[target_layer] = None
+                    return
+                plan = plan_move(num_local, old_np, new_np, self._move_group.rank())
+        else:
+            new_phy2log, old_np, new_np, _pred = self._compute_placement(
+                model_state, source_layer, target_layer, return_pred=True
+            )
+            new_phy2log_gpu = new_phy2log[0]
+            # Always accumulate per-forward total moves (host-side, cheap).
+            self._fwd_moved = getattr(self, "_fwd_moved", 0) + int(
+                (old_np != new_np).sum()
+            )
+            # DBG: did the live placement actually lower this layer's predicted
+            # straggler? (old_np vs new_np under the *perfect* predicted load)
+            self._dbg_mv = getattr(self, "_dbg_mv", 0) + 1
+            if self._dbg_mv % 500 == 0:
+                pn = _pred.cpu().numpy()
+                nr = self._move_group.size()
+                so = pn[old_np].reshape(nr, -1).sum(1)
+                sn = pn[new_np].reshape(nr, -1).sum(1)
+                nmoved = int((old_np != new_np).sum())
+                logger.info(
+                    "PROACTIVE dbg L%d: pred_strag old=%.3f -> new=%.3f  moved=%d  "
+                    "predsum=%.0f", target_layer,
+                    so.max() / so.mean() if so.mean() > 0 else 0,
+                    sn.max() / sn.mean() if sn.mean() > 0 else 0,
+                    nmoved, pn.sum(),
+                )
+            if (old_np == new_np).all():
+                self._inflight[target_layer] = None
+                return
+            plan = plan_move(num_local, old_np, new_np, self._move_group.rank())
+        if plan is None:  # precomputed transition was a no-op (old == new)
+            self._inflight[target_layer] = None
+            return
+        buf = self._move_buffers[target_layer % len(self._move_buffers)]
+        expert_weights = model_state.model.expert_weights[target_layer]
+        # Side stream must see the current weights before reading/sending them.
+        self._move_stream.wait_stream(torch.cuda.current_stream())
+        event = torch.cuda.Event()
+        if self._ce_mover is not None:
+            # Copy-engine peer-pull transfer: local relabels + direct DMA pulls
+            # from peer weights into local staging, all on the side stream; no
+            # NCCL kernels, no SM-resident copies on either side's compute.
+            # The pre-move map (source slots of incoming experts) is the host
+            # mirror: _current_np[target] is only advanced at apply time.
+            from .rebalance_execute import plan_pulls
+            _old_for_pulls = (
+                self._current_np[target_layer] if self._current_np is not None
+                else old_np
+            )
+            pulls = plan_pulls(plan.transfer_metadata, _old_for_pulls, num_local)
+            with torch.cuda.stream(self._move_stream):
+                for _dst, _src in plan.local_copy_pairs:
+                    for _w, _b in zip(expert_weights, buf):
+                        _b[_dst].copy_(_w[_src], non_blocking=True)
+                self._ce_mover.execute_pulls(target_layer, pulls, buf)
+            event.record(self._move_stream)
+            self._inflight[target_layer] = {
+                "buf": buf,
+                "event": event,
+                "plan": plan,
+                "new_np": new_np,
+                "new_phy2log_gpu": new_phy2log_gpu,
+            }
+            return
+        if self._side_apply:
+            # HIDDEN weight movement (VLLM_PROACTIVE_SIDE_APPLY=1): staging
+            # copies, P2P transfer AND the buffer->weight copies all run on the
+            # side stream at issue time. The critical path keeps only the
+            # event wait + the (microsecond) MAP update at the target layer's
+            # pre-hook -- the map flip must stay on the main stream because the
+            # routing path reads the map tensors through its own references and
+            # a side-stream fill_(-1)/scatter window is visible to it (learned
+            # the hard way: IndexKernel OOB asserts). Weights are safe to write
+            # early: layer t's weights have no reader until layer t, which is
+            # ordered by the wait_event; within the side stream, FIFO orders
+            # the sends (reads of old weights) before the copy-back (writes),
+            # and staging-buffer reuse by a later move is same-stream ordered.
+            with torch.cuda.stream(self._move_stream):
+                execute_move_plan(
+                    plan, expert_weights, buf, self._move_comm, target_layer
+                )
+                move_from_buffer(
+                    expert_weights=expert_weights,
+                    expert_weights_buffers=buf,
+                    transfer_metadata=plan.transfer_metadata,
+                    new_indices=new_np,
+                    ep_rank=self._move_group.rank(),
+                )
+            event.record(self._move_stream)
+            self._inflight[target_layer] = {
+                "event": event,
+                "new_np": new_np,
+                "new_phy2log_gpu": new_phy2log_gpu,
+                "weights_applied": True,
+            }
+            return
+        # Local weight->buffer copies on the main stream (as measured on
+        # Perlmutter); the P2P runs on _move_comm's side stream.
+        execute_move_plan(plan, expert_weights, buf, self._move_comm, target_layer)
+        event.record(self._move_stream)
+        self._inflight[target_layer] = {
+            "buf": buf,
+            "event": event,
+            "plan": plan,
+            "new_np": new_np,
+            "new_phy2log_gpu": new_phy2log_gpu,
+        }
+
+    def _apply_move(self, target_layer: int) -> None:
+        """Apply the move issued for target_layer: wait the side-stream event, copy
+        buffers into the weights and update maps -- before target_layer computes."""
+        st = self._inflight.pop(target_layer, None)
+        if not st:
+            return
+        torch.cuda.current_stream().wait_event(st["event"])
+        if st.get("weights_applied"):
+            # Side-apply path: weights were already copied on the side stream;
+            # only the (microsecond) map flip runs here on the main stream,
+            # safely ordered before this layer's routing reads it.
+            model_state = next(iter(self.model_states.values()))
+            self._update_layer_maps_gpu(
+                model_state, target_layer, st["new_phy2log_gpu"]
+            )
+            if self._current_np is not None:
+                self._current_np[target_layer] = st["new_np"]
+            return
+        model_state = next(iter(self.model_states.values()))
+        ep_group = get_ep_group().device_group
+        plan = st["plan"]
+        move_from_buffer(
+            expert_weights=model_state.model.expert_weights[target_layer],
+            expert_weights_buffers=st["buf"],
+            transfer_metadata=plan.transfer_metadata,
+            new_indices=st["new_np"],
+            ep_rank=ep_group.rank(),
+        )
+        self._update_layer_maps_gpu(model_state, target_layer, st["new_phy2log_gpu"])
+        if self._current_np is not None:
+            self._current_np[target_layer] = st["new_np"]
+
+    def _rearrange_from_logical_load(
+        self,
+        loads: list[torch.Tensor],
+        policy: type[AbstractEplbPolicy] | None = None,
+    ) -> None:
+        """Rebalance every model from a SUPPLIED per-logical-expert load (one
+        [num_moe_layers, num_logical_experts] tensor per model) instead of the
+        trailing window, with the synchronous mover, then commit the maps.
+        Used by the static-balance baseline and by whole_pass proactive mode.
+        Every EP rank must pass identical loads (collective)."""
+        ep_group = get_ep_group().device_group
+        first = next(iter(self.model_states.values())).model
+        num_replicas = first.num_physical_experts
+        num_groups = first.num_expert_groups
+        num_nodes = get_node_count()
+        num_gpus = ep_group.size()
+        if num_gpus % num_nodes != 0:
+            num_nodes = 1
+        policy = policy or self.policy
+        for eplb_model_state, load in zip(self.model_states.values(), loads):
+            new_physical_to_logical_map = policy.rebalance_experts(
+                load.detach().to("cpu"),
+                num_replicas,
+                num_groups,
+                num_nodes,
+                num_gpus,
+                eplb_model_state.physical_to_logical_map.cpu(),
+            )
+            rearrange_expert_weights_inplace(
+                eplb_model_state.physical_to_logical_map,
+                new_physical_to_logical_map,
+                eplb_model_state.model.expert_weights,
+                eplb_model_state.expert_buffer,
+                ep_group,
+                eplb_model_state.communicator,
+                False,
+                None,
+            )
+            _commit_eplb_maps(
+                eplb_model_state,
+                new_physical_to_logical_map=new_physical_to_logical_map,
+            )
+
+    def _apply_static_balance_map(self, model_state: EplbModelState) -> None:
+        """MoEInf static-balance baseline (measurement): install a FIXED balanced
+        placement at startup from a precomputed run-average per-expert load
+        (VLLM_STATIC_BALANCE_MAP=<npz with key 'load'>, recorded with
+        VLLM_DUMP_FULL_LOAD), with no subsequent movement (run with a huge
+        --eplb-config step_interval). balanced_packing places the per-expert
+        loads onto ranks so per-rank sums are even; the router's
+        logical->physical gather then delivers balanced load every forward."""
+        path = os.environ.get("VLLM_STATIC_BALANCE_MAP")
+        if not path or self.proactive_enabled:
+            return
+        arr = np.asarray(np.load(path)["load"])
+        model = model_state.model
+        assert arr.shape == (model.num_moe_layers, model.num_logical_experts), (
+            f"static map {arr.shape} vs model "
+            f"({model.num_moe_layers}, {model.num_logical_experts})"
+        )
+        logger.info(
+            "Static balance: avg load %s from %s -> one-time balanced packing "
+            "(no movement after)",
+            tuple(arr.shape),
+            path,
+        )
+        load = torch.from_numpy(arr).to(torch.int64)
+        self._rearrange_from_logical_load([load], policy=DefaultEplbPolicy)
 
     def rearrange(
         self,

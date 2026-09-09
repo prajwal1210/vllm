@@ -1,0 +1,883 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Default-vector (YALIS) layer-ahead expert predictor + accuracy harness.
+
+This is the *content-driven* predictor that replaces the trace-backed
+``OracleLoadPredictor`` (see ``predictor.py`` / ``DEFAULT_VECTOR_INTEGRATION.md``).
+While computing MoE layer ``i`` it predicts layer ``i + k``'s routing **online**
+from the live activations, using YALIS's default-vector approximation:
+
+    dv     = (w * default_vect[ids]).sum(over top-k)   # ~ this layer's MoE output
+    quasi  = next_layer_post_attn_norm(h_resid + dv)    # ~ next layer's MoE input
+                                                        #   (skips next attention)
+    logits = next_layer_gate(quasi)
+    next_ids = topk(logits)                             # predicted expert set i+1
+
+``default_vect[e]`` is a precomputed representative residual-stream embedding for
+expert ``e`` (``defaultvect/dv_buff_*/buff_{layer}.pt`` -> key ``default_vect``,
+shape ``[n_expert, n_embd]``). It stands in for actually running expert ``e``'s
+FFN so the next layer's gate can be evaluated without running the experts.
+
+This module is **diagnostic-first**: its primary job right now is to measure how
+well the prediction matches the model's *actual* routing one layer later (the
+"predictor accuracy vs oracle" question). Because layer ``i + 1`` recomputes its
+true routing anyway, the ground truth is self-contained in a single forward --
+no recorded oracle trace is needed. The same predicted load vector is what a
+``DefaultVectorLoadPredictor`` will later feed to the proactive EPLB controller.
+
+Activation by env (all no-ops when unset):
+  VLLM_DV_PREDICT=1            enable the harness
+  VLLM_DV_BUFF_DIR=<path>      dir holding buff_{layer}.pt default-vector files
+  VLLM_DV_K=1                  look-ahead depth in layers (k>1 chains the approx)
+  VLLM_DV_DUMP=<path.npz>      where to write per-(pass,layer) accuracy records
+
+Eager only: the topk + bincount + host copy cannot run inside a CUDA graph, the
+same constraint the expert-load dump plugin has. Run with ``enforce_eager=True``.
+Routing is identical eager vs graph, so this is not a measurement compromise.
+"""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+import torch
+
+__all__ = [
+    "DefaultVectorHarness",
+    "get_dv_harness",
+    "maybe_init_dv_harness",
+    "wire_dv_predictor",
+]
+
+# ---------------------------------------------------------------------------
+# Fused kernels for the prediction hot path. top-k (top-8 of 128) and the
+# residual-add + RMSNorm dominate the non-GEMM cost. Hand-Triton top-k beats
+# torch.topk 6.8x AND beats vLLM's fused_topk on this large-prefill workload:
+# fused_topk's wrapper allocates 3 buffers/call (+18ms in-harness), and direct
+# ops.topk_softmax wins at small T but loses at the dominant 16k shape and emits
+# int32 (needs a conversion for scatter) -- benchmarked in experiments/bench_*.
+# All three give the IDENTICAL routing set (1.0). So Triton is primary; both fall
+# back to torch off-GPU. add-rmsnorm has no non-mutating vLLM op -> Triton too.
+# cuBLAS does the three GEMMs.
+# ---------------------------------------------------------------------------
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover - import guarded for CPU-only environments
+    _HAS_TRITON = False
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _topk_kernel(x_ptr, val_ptr, idx_ptr, n_rows, E: tl.constexpr,
+                     K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr):
+        pid = tl.program_id(0)
+        rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+        rmask = rows < n_rows
+        eoffs = tl.arange(0, BLOCK_E)
+        emask = eoffs < E
+        x = tl.load(x_ptr + rows[:, None] * E + eoffs[None, :],
+                    mask=rmask[:, None] & emask[None, :],
+                    other=-float("inf")).to(tl.float32)
+        for k in range(K):
+            m = tl.max(x, axis=1)
+            idx = tl.argmax(x, axis=1)
+            tl.store(val_ptr + rows * K + k, m, mask=rmask)
+            tl.store(idx_ptr + rows * K + k, idx, mask=rmask)
+            x = tl.where(eoffs[None, :] == idx[:, None], -float("inf"), x)
+
+    @triton.jit
+    def _topk_halves_kernel(x_ptr, idx_ptr, n_tok, S: tl.constexpr,
+                            E: tl.constexpr, K: tl.constexpr,
+                            BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr):
+        """Top-k of each [T, E] half of a column-concatenated [T, S*E] logits
+        matrix, in ONE launch. Row r of the S*T virtual rows maps to
+        (half = r // n_tok, token = r % n_tok); ids land half-major in idx_ptr
+        ([S, T, K] layout). Set-only (no values kept)."""
+        pid = tl.program_id(0)
+        rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+        rmask = rows < n_tok * S
+        half = rows // n_tok
+        token = rows % n_tok
+        eoffs = tl.arange(0, BLOCK_E)
+        emask = eoffs < E
+        x = tl.load(x_ptr + token[:, None] * (S * E) + half[:, None] * E
+                    + eoffs[None, :],
+                    mask=rmask[:, None] & emask[None, :],
+                    other=-float("inf")).to(tl.float32)
+        for k in range(K):
+            idx = tl.argmax(x, axis=1)
+            tl.store(idx_ptr + rows * K + k, idx, mask=rmask)
+            x = tl.where(eoffs[None, :] == idx[:, None], -float("inf"), x)
+
+
+# OFFLINE-tuned configs (experiments/dv_autotune_offline.py, A100; regenerate per
+# GPU). Plain bucket lookup -> shape-adaptive, NO @triton.autotune runtime re-tune.
+def _topk_cfg(n: int) -> tuple[int, int]:
+    """(BLOCK_M, num_warps) for an n-row top-k (good cluster is ~flat; avoids the
+    bad corners)."""
+    if n <= 512:
+        return 16, 4
+    return 32, 8
+
+
+def _route_topk(
+    logits: torch.Tensor, top_k: int, renormalize: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(renormalized softmax weights fp32, ids int64)`` for the top-k.
+
+    The SET equals ``topk(logits)`` (softmax is monotonic) -- identical to vLLM's
+    routing kernel (verified 1.0). The renormalized weights are ``softmax`` over the
+    k selected logits (== norm_topk_prob renorm). Callers needing only the SET pass
+    ``renormalize=False`` and ignore the weights.
+    """
+    if _HAS_TRITON and logits.is_cuda:
+        n, e = logits.shape
+        vals = torch.empty(n, top_k, device=logits.device, dtype=torch.float32)
+        ids = torch.empty(n, top_k, device=logits.device, dtype=torch.int64)
+        BLOCK_M, nw = _topk_cfg(n)
+        _topk_kernel[(triton.cdiv(n, BLOCK_M),)](
+            logits, vals, ids, n, e, top_k, BLOCK_M,
+            triton.next_power_of_2(e), num_warps=nw,
+        )
+    else:
+        vals, ids = torch.topk(logits.float(), top_k, dim=-1)
+    return torch.softmax(vals, dim=-1), ids
+
+
+def _route_topk_halves(
+    logits_cat: torch.Tensor, s: int, num_experts: int, top_k: int
+) -> torch.Tensor:
+    """Set-only top-k over each [T, E] half of a [T, s*E] concatenated logits
+    matrix. Returns ids as [s, T, top_k] int64 (indices within each half's
+    0..E-1 range). One kernel launch for all halves on GPU; torch fallback."""
+    n_tok = logits_cat.shape[0]
+    if _HAS_TRITON and logits_cat.is_cuda:
+        ids = torch.empty(s, n_tok, top_k, device=logits_cat.device,
+                          dtype=torch.int64)
+        BLOCK_M, nw = _topk_cfg(n_tok * s)
+        _topk_halves_kernel[(triton.cdiv(n_tok * s, BLOCK_M),)](
+            logits_cat, ids, n_tok, s, num_experts, top_k, BLOCK_M,
+            triton.next_power_of_2(num_experts), num_warps=nw,
+        )
+        return ids
+    halves = logits_cat.float().view(n_tok, s, num_experts)
+    _, ids = torch.topk(halves, top_k, dim=-1)  # [T, s, K]
+    return ids.permute(1, 0, 2).contiguous().long()
+
+
+class DefaultVectorHarness:
+    """Holds per-layer default vectors + next-layer refs and scores predictions.
+
+    Wired once after model construction (``maybe_init_dv_harness``); the decoder
+    layer calls :meth:`step` each MoE layer with the post-attention residual and
+    the MoE input. Predictions for layer ``i + k`` are stashed and compared
+    against the actual routing when layer ``i + k`` runs.
+    """
+
+    def __init__(
+        self,
+        *,
+        buff_dir: str,
+        top_k: int,
+        renormalize: bool,
+        num_experts: int,
+        k: int,
+        dump_path: str | None,
+        record: bool = True,
+    ) -> None:
+        self.buff_dir = buff_dir
+        self.top_k = top_k
+        self.renormalize = renormalize
+        self.num_experts = num_experts
+        self.k = max(1, k)
+        self.dump_path = dump_path
+        # When False (proactive controller path) skip the per-token accuracy
+        # scoring -- it does a host copy per layer; the controller only needs the
+        # GPU `pred_load_by_layer` below, which stays device-resident (no sync).
+        self.record = record
+        # Predicted per-logical-expert load for each target layer, refreshed every
+        # forward and kept ON GPU for `DefaultVectorLoadPredictor` -> MinMove.
+        # {target_layer: [num_experts] float load}.
+        self.pred_load_by_layer: dict[int, torch.Tensor] = {}
+        # Pipelined host-side view (proactive only): {target: (pinned [E] float32,
+        # event)}. The copy is issued non-blocking at step(target - k); by the
+        # time the controller consumes it (target - 1) the event has completed
+        # under normal host run-ahead, so reading it never drains the GPU queue.
+        self.pred_host: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
+        # Batched multi-target prediction (VLLM_DV_STRIDE=s, live path only):
+        # every s-th layer predicts s consecutive targets with ONE GEMM against
+        # a column-concatenated [H, s*E] folded router, one strided top-k
+        # launch, one scatter and one pinned D2H for the whole block -- the
+        # predictor is launch-bound, so this divides its cost by ~s. Targets
+        # alternate hop distances k..k+s-1 (accuracy mix). Default 1 = off.
+        self.stride = max(1, int(os.environ.get("VLLM_DV_STRIDE", "1")))
+        self.next_Mcat: dict[int, torch.Tensor] = {}
+        self.next_bias_cat: dict[int, torch.Tensor | None] = {}
+        self._pin_cat: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
+        self._half_off: torch.Tensor | None = None
+        # Persistent [max_tokens, num_experts] scratch for the scatter-GEMM, so the
+        # hot path never allocates (token count varies per forward under chunked
+        # prefill -> a fresh torch.zeros each call would churn the allocator).
+        self._wbuf: torch.Tensor | None = None
+        # Prediction scheme (paper arXiv 2603.19289 router-based prefetching):
+        #   "default_vector" = topk(h@M + W@dvM)  (full router-based, ~90% recall)
+        #   "residual"       = topk(h@M)          (drop the d_l term; 1 GEMM, cheaper,
+        #                                          lower recall -- latency/accuracy knob)
+        # Both use the algebra that folds RMSNorm into M = norm_w ⊙ next_gate_w.
+        self.scheme = os.environ.get("VLLM_DV_SCHEME", "default_vector")
+        self.next_M: dict[int, torch.Tensor] = {}     # [H, E] per layer
+        self.next_dvM: dict[int, torch.Tensor] = {}   # [E, E] per layer
+        self.next_bias: dict[int, torch.Tensor | None] = {}  # next router bias [E]
+        self._ones: torch.Tensor | None = None        # scatter_add src for load hist
+        # Periodic flush: the harness lives in a TP-worker process whose atexit
+        # does not reliably fire on worker kill (see project gotchas), so write
+        # the npz incrementally every `flush_every` records.
+        self.flush_every = int(os.environ.get("VLLM_DV_FLUSH", "200"))
+        # Sum predicted load across the EP group before stashing (DP replicas
+        # see different batches but share one map). Set for the live proactive
+        # path when VLLM_PROACTIVE_DP_AWARE=1.
+        self._dp_reduce = (
+            not record
+            and os.environ.get("VLLM_PROACTIVE_DP_AWARE", "0") == "1"
+        )
+
+        # Per-layer wiring, filled by register_layer(). Keyed by MoE layer index.
+        self.default_vect: dict[int, torch.Tensor] = {}
+        self.gate: dict[int, torch.nn.Module] = {}
+        self.next_norm: dict[int, torch.nn.Module] = {}
+        self.next_gate: dict[int, torch.nn.Module] = {}
+        # Next layer's RMSNorm weight + eps, for the fused add-rmsnorm kernel.
+        self.next_norm_weight: dict[int, torch.Tensor] = {}
+        self.next_norm_eps: dict[int, float] = {}
+        self._layers: list[int] = []
+        self._first_layer: int | None = None
+
+        # Predictions awaiting their actual layer, keyed by
+        # (target_layer, scheme, hop) where scheme is "residual" (pure, same h
+        # for every hop) or "chained" (h propagated via W @ dv per hop).
+        self._pending: dict[tuple[int, str, int], torch.Tensor] = {}
+        self._pass: int = -1
+
+        # Accumulated per-(pass, layer, scheme, hop) records.
+        self._rec_pass: list[int] = []
+        self._rec_layer: list[int] = []
+        self._rec_recall: list[float] = []
+        self._rec_ntok: list[int] = []
+        self._rec_cos: list[float] = []
+        self._rec_hop: list[int] = []
+        self._rec_scheme: list[int] = []  # 0 = residual (pure), 1 = chained
+        self._pred_load: list[np.ndarray] = []
+        self._actual_load: list[np.ndarray] = []
+        self._registered = False
+
+    # -- wiring -----------------------------------------------------------
+    def register_layer(
+        self,
+        layer_idx: int,
+        gate: torch.nn.Module,
+        next_norm: torch.nn.Module | None,
+        next_gate: torch.nn.Module | None,
+    ) -> None:
+        """Load ``buff_{layer_idx}.pt`` and record this layer's refs.
+
+        ``next_norm`` / ``next_gate`` are the *next* MoE layer's
+        ``post_attention_layernorm`` and router ``gate`` (None for the last
+        layer, which makes no prediction).
+        """
+        # The "residual" scheme (topk(h@M)) needs only model weights -> NO default
+        # vectors. Skip loading buff_*.pt (e.g. gpt-oss, where we have no vectors).
+        if self.scheme != "residual":
+            path = os.path.join(self.buff_dir, f"buff_{layer_idx}.pt")
+            state = torch.load(path, map_location="cpu")
+            dv = state["default_vect"]
+            assert dv.shape[0] == self.num_experts, (
+                f"buff_{layer_idx} has {dv.shape[0]} experts, model has "
+                f"{self.num_experts} -- wrong default-vector set for this model"
+            )
+            self.default_vect[layer_idx] = dv
+        self.gate[layer_idx] = gate
+        if next_norm is not None and next_gate is not None:
+            self.next_norm[layer_idx] = next_norm
+            self.next_gate[layer_idx] = next_gate
+            # Pull the RMSNorm weight + eps for the fused add-rmsnorm kernel
+            # (matches vLLM RMSNorm: fp32 var, cast-to-dtype, then * weight).
+            self.next_norm_weight[layer_idx] = next_norm.weight.data
+            self.next_norm_eps[layer_idx] = float(
+                getattr(next_norm, "variance_epsilon", 1e-6)
+            )
+            # Next router bias (gpt-oss: nn.Linear has one; Qwen3: None). With a
+            # bias the RMSNorm's per-row scalar can't be dropped (it scales x@M
+            # relative to the constant bias), so the predict path keeps `rinv`.
+            self.next_bias[layer_idx] = getattr(next_gate, "bias", None)
+        self._layers.append(layer_idx)
+        self._first_layer = min(self._layers)
+        self._registered = True
+
+    def _dv_on(self, layer_idx: int, like: torch.Tensor) -> torch.Tensor:
+        dv = self.default_vect[layer_idx]
+        if dv.device != like.device or dv.dtype != like.dtype:
+            dv = dv.to(device=like.device, dtype=like.dtype)
+            self.default_vect[layer_idx] = dv  # cache the moved copy
+        return dv
+
+    # -- per-layer step ---------------------------------------------------
+    @torch.no_grad()
+    def step(
+        self,
+        layer_idx: int,
+        h_resid: torch.Tensor,
+        moe_input: torch.Tensor,
+    ) -> None:
+        """Score the pending prediction for this layer and predict ``+k``.
+
+        Args:
+            layer_idx: index of the MoE layer currently executing.
+            h_resid: post-attention residual stream ``h`` (= YALIS ``sattn``),
+                shape ``[num_tokens, hidden]``.
+            moe_input: the MoE block input ``post_attn_norm(h)``, ``[T, hidden]``.
+        """
+        if layer_idx == self._first_layer:
+            # New forward pass: bump the pass counter and drop stale predictions
+            # that crossed the forward boundary (e.g. last layer's +k).
+            self._pass += 1
+            self._pending.clear()
+            # Proactive path: also drop last forward's load predictions, so a
+            # controller read that outruns this forward's steps gets the
+            # uniform fallback (no move) instead of silently stale data.
+            if not self.record:
+                self.pred_load_by_layer.clear()
+
+        h_resid = h_resid.reshape(-1, h_resid.shape[-1])
+
+        # Current router logits are needed by the record (scoring) path and by the
+        # default_vector scheme (its W@dvM term). The "residual" scheme predicts
+        # from h alone (topk(h@M)), so it needs NO gate -> skip the GEMM there.
+        need_logits = self.record or self.scheme == "default_vector"
+        logits = None
+        if need_logits:
+            out = self.gate[layer_idx](moe_input.reshape(-1, moe_input.shape[-1]))
+            # ReplicatedLinear (Qwen3) returns (logits, bias); nn.Linear (gpt-oss
+            # router) returns the logits tensor directly.
+            logits = out[0] if isinstance(out, tuple) else out
+
+        # Diagnostic accuracy path (record=True): score every pending prediction
+        # targeting this layer against its actual routing (host copies, so off
+        # the proactive path), then predict layers +1..+k with both schemes.
+        if self.record:
+            _, ids = _route_topk(logits, self.top_k, renormalize=False)
+            for key in [k for k in self._pending if k[0] == layer_idx]:
+                self._score(layer_idx, self._pending.pop(key), ids,
+                            scheme=key[1], hop=key[2])
+            self._predict_hops(layer_idx, h_resid, logits)
+            return
+
+        # Proactive path: predict layer i+k's load (consumed by the controller).
+        # k = VLLM_DV_K is the PREDICTION depth: producing target t's load k
+        # layers early is what lets the controller read it with a completed
+        # event instead of draining the GPU queue (see pred_host).
+        target = layer_idx + self.k
+        if self.stride > 1:
+            if (layer_idx - (self._first_layer or 0)) % self.stride == 0:
+                self._predict_batched(layer_idx, h_resid)
+        elif self.k == 1:
+            if layer_idx in self.next_norm:
+                self._predict_full(layer_idx, h_resid, logits)
+                self._stash_host(layer_idx + 1)
+        elif (target - 1) in self.next_norm:
+            # hop-k pure residual: one GEMM against the TARGET's folded router
+            # (M keyed by target-1). The W@dvM term is a hop-1 construct;
+            # chained multi-hop lives in record mode only (needs real vectors).
+            lg = h_resid @ self._ensure_M(target - 1, h_resid)
+            lg = self._apply_bias(target - 1, lg, h_resid)
+            _, ids = _route_topk(lg, self.top_k, renormalize=False)
+            self._store_load(target, ids)
+            self._stash_host(target)
+
+    def _ensure_M(self, layer_idx: int, like: torch.Tensor) -> torch.Tensor:
+        """Precompute (once) ``M = norm_weight ⊙ next_gate_weight`` as [H, E].
+
+        The prediction needs only the next-layer expert SET, so the RMSNorm's
+        per-row positive scale is irrelevant to ``topk`` and is dropped, and its
+        elementwise weight folds into the gate:
+            topk(rmsnorm(x) @ ngate) == topk(x @ M),  M[h,e] = norm_w[h]·ngate_w[e,h].
+        Eliminates the RMSNorm kernel entirely (see experiments/dv_algebra.py)."""
+        M = self.next_M.get(layer_idx)
+        if M is None:
+            nw = self.next_norm_weight[layer_idx].to(like.device, torch.float32)
+            ngw = self.next_gate[layer_idx].weight.to(torch.float32)  # [E, H]
+            M = (nw.unsqueeze(0) * ngw).t().contiguous().to(like.dtype)  # [H, E]
+            self.next_M[layer_idx] = M
+        return M
+
+    def _ensure_dvM(self, layer_idx: int, like: torch.Tensor) -> torch.Tensor:
+        """Precompute (once) ``dvM = dv @ M`` as [E, E]. Then the default-vector
+        term ``(W@dv)@M`` collapses to ``W @ dvM`` -- a tiny [T,E]@[E,E] GEMM
+        instead of the big [T,E]@[E,H] ``W@dv`` (N: H->E)."""
+        dvM = self.next_dvM.get(layer_idx)
+        if dvM is None:
+            dv = self._dv_on(layer_idx, like).to(torch.float32)  # [E, H]
+            M = self._ensure_M(layer_idx, like).to(torch.float32)
+            self.next_dvM[layer_idx] = dvM = (dv @ M).contiguous().to(like.dtype)
+        return dvM
+
+    def _apply_bias(
+        self, src_layer: int, logits_n: torch.Tensor, x: torch.Tensor
+    ) -> torch.Tensor:
+        """If the next router has a bias (gpt-oss), the RMSNorm per-row scalar is
+        NOT droppable (it scales x@M against the constant bias) -> apply
+        ``rinv·(x@M) + bias`` with rinv from the (approximate) residual ``x``."""
+        bias = self.next_bias.get(src_layer)
+        if bias is None:
+            return logits_n
+        eps = self.next_norm_eps[src_layer]
+        rinv = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
+        return (logits_n.float() * rinv + bias.float()).to(logits_n.dtype)
+
+    def _scatter_w(
+        self, w: torch.Tensor, ids: torch.Tensor, like: torch.Tensor
+    ) -> torch.Tensor:
+        """Scatter top-k routing weights to a dense [T, E] matrix (persistent
+        scratch, so the hot path never allocates)."""
+        n_tok = w.shape[0]
+        if (
+            self._wbuf is None
+            or self._wbuf.shape[0] < n_tok
+            or self._wbuf.dtype != like.dtype
+            or self._wbuf.device != like.device
+        ):
+            self._wbuf = torch.empty(
+                n_tok, self.num_experts, device=like.device, dtype=like.dtype
+            )
+        W = self._wbuf[:n_tok]
+        W.zero_()
+        W.scatter_(1, ids, w.to(like.dtype))
+        return W
+
+    def _predict_hops(
+        self, layer_idx: int, h_resid: torch.Tensor, logits: torch.Tensor
+    ) -> None:
+        """Record-mode multi-hop prediction: from layer ``i``, predict the expert
+        set of layers ``i+1 .. i+k`` (k = VLLM_DV_K).
+
+        Two schemes, both scored per hop when possible:
+          - "residual" (pure): ``topk(h_i @ M_{t-1})`` -- the SAME ``h`` for every
+            hop (assumes the residual stream barely moves). No vectors needed.
+          - "chained" (needs default vectors): propagate the approximate residual
+            ``h <- h + W_{t-1} @ dv[t-1]`` through each intermediate MoE layer;
+            hop 1 uses the layer's ACTUAL routing for W, later hops use the
+            PREDICTED routing of the previous hop. Hop 1 == the wired
+            ``default_vector`` scheme; hop j compounds its own set errors.
+        """
+        # (a) pure residual: one GEMM per hop, h unchanged.
+        for j in range(1, self.k + 1):
+            t = layer_idx + j
+            if (t - 1) not in self.next_norm:
+                break
+            lg = h_resid @ self._ensure_M(t - 1, h_resid)
+            lg = self._apply_bias(t - 1, lg, h_resid)
+            _, ids_j = _route_topk(lg, self.top_k, renormalize=False)
+            self._pending[(t, "residual", j)] = ids_j
+        # (b) dv-chained: only when this model has default vectors loaded.
+        if not self.default_vect:
+            return
+        w, ids = _route_topk(logits, self.top_k, renormalize=self.renormalize)
+        cum = h_resid
+        for j in range(1, self.k + 1):
+            t = layer_idx + j
+            if (t - 1) not in self.next_norm or (t - 1) not in self.default_vect:
+                break
+            dv = self._dv_on(t - 1, h_resid)  # [E, H] vectors of layer t-1
+            W = self._scatter_w(w, ids, h_resid)
+            cum = cum + W @ dv  # h_{t} ~= h_{t-1} + moe_out_{t-1} (skip attn)
+            lg = cum @ self._ensure_M(t - 1, h_resid)
+            lg = self._apply_bias(t - 1, lg, cum)
+            w, ids = _route_topk(lg, self.top_k, renormalize=self.renormalize)
+            self._pending[(t, "chained", j)] = ids
+
+    def _predict_full(
+        self, layer_idx: int, h_resid: torch.Tensor, logits: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Predict ``layer_idx + 1``'s expert SET and store its GPU load vector.
+
+        Both schemes use the algebraic form (RMSNorm folded into ``M``):
+          residual:        next_ids = topk(h @ M)               -- 1 GEMM, no routing
+          default_vector:  next_ids = topk(h @ M + W @ dvM)     -- adds the d_l term
+        ``W`` is the current routing scattered to [T, E]. With a next-router BIAS
+        (gpt-oss) the RMSNorm scalar can't be dropped, so we apply
+        ``logits_n = rinv·(x@M) + bias``, rinv from the residual ``h``. Returns ids."""
+        logits_n = h_resid @ self._ensure_M(layer_idx, h_resid)  # x@M (x = h)
+        if self.scheme == "default_vector" and logits is not None:
+            w, ids = _route_topk(logits, self.top_k, renormalize=self.renormalize)
+            W = self._scatter_w(w, ids, h_resid)
+            logits_n = logits_n + W @ self._ensure_dvM(layer_idx, h_resid)
+        # rinv uses x=h (exact for residual; default_vector+bias would need approx,
+        # but that path needs vectors we only have for Qwen3, which is bias-free).
+        logits_n = self._apply_bias(layer_idx, logits_n, h_resid)
+        _, next_ids = _route_topk(logits_n, self.top_k, renormalize=False)
+        self._store_load(layer_idx + 1, next_ids)
+        return next_ids
+
+    def _store_load(self, target: int, next_ids: torch.Tensor) -> None:
+        """GPU load histogram for ``target`` via scatter_add, NOT torch.bincount:
+        bincount is launch-bound (~5ms/forward of pure dispatch overhead,
+        T-independent); scatter_add with a persistent ones buffer is ~3x cheaper
+        (see dv_resid_decomp.py)."""
+        flat = next_ids.reshape(-1)
+        n = flat.numel()
+        if self._ones is None or self._ones.shape[0] < n or self._ones.device != flat.device:
+            self._ones = torch.ones(n, device=flat.device, dtype=torch.float32)
+        load = torch.zeros(self.num_experts, device=flat.device, dtype=torch.float32)
+        load.scatter_add_(0, flat, self._ones[:n])
+        self.pred_load_by_layer[target] = load
+
+    def _predict_batched(self, layer_idx: int, h_resid: torch.Tensor) -> None:
+        """Predict targets ``layer_idx+k .. layer_idx+k+stride-1`` in one shot
+        (live path): one GEMM against the column-concatenated folded routers,
+        one strided top-k, one scatter, one pinned D2H + event for the block."""
+        s = self.stride
+        t0 = layer_idx + self.k
+        targets = [t for t in range(t0, t0 + s) if (t - 1) in self.next_norm]
+        if not targets:
+            return
+        s_eff = len(targets)
+        E = self.num_experts
+        Mcat = self.next_Mcat.get(layer_idx)
+        if Mcat is None or Mcat.shape[1] != s_eff * E:
+            Mcat = torch.cat(
+                [self._ensure_M(t - 1, h_resid) for t in targets], dim=1
+            ).contiguous()
+            self.next_Mcat[layer_idx] = Mcat
+            biases = [self.next_bias.get(t - 1) for t in targets]
+            self.next_bias_cat[layer_idx] = (
+                torch.cat([b.float() for b in biases], dim=0)
+                if all(b is not None for b in biases) else None
+            )
+        lg = h_resid @ Mcat  # [T, s_eff*E] -- one GEMM for the whole block
+        bias_cat = self.next_bias_cat.get(layer_idx)
+        if bias_cat is not None:
+            # rinv from h is shared by all targets (same eps across layers).
+            eps = self.next_norm_eps[targets[0] - 1]
+            rinv = torch.rsqrt(
+                h_resid.float().pow(2).mean(-1, keepdim=True) + eps
+            )
+            lg = (lg.float() * rinv + bias_cat).to(h_resid.dtype)
+        ids = _route_topk_halves(lg, s_eff, E, self.top_k)  # [s_eff, T, K]
+        # One scatter for every half: offset half j's ids by j*E.
+        if (self._half_off is None or self._half_off.shape[0] < s
+                or self._half_off.device != ids.device):
+            self._half_off = (
+                torch.arange(s, device=ids.device) * E
+            ).view(-1, 1, 1)
+        flat = (ids + self._half_off[:s_eff]).reshape(-1)
+        n = flat.numel()
+        if (self._ones is None or self._ones.shape[0] < n
+                or self._ones.device != flat.device):
+            self._ones = torch.ones(n, device=flat.device, dtype=torch.float32)
+        load_cat = torch.zeros(
+            s_eff * E, device=flat.device, dtype=torch.float32
+        )
+        load_cat.scatter_add_(0, flat, self._ones[:n])
+        load2d = load_cat.view(s_eff, E)
+        for j, t in enumerate(targets):
+            self.pred_load_by_layer[t] = load2d[j]
+        if not load2d.is_cuda:  # CPU (unit tests): no pinned stash
+            return
+        # One pinned D2H + ONE event for the block; per-target row views.
+        ent = self._pin_cat.get(layer_idx)
+        if ent is None or ent[0].shape[0] < s_eff:
+            ent = (
+                torch.empty(s_eff, E, dtype=torch.float32, pin_memory=True),
+                torch.cuda.Event(),
+            )
+            self._pin_cat[layer_idx] = ent
+        pin, ev = ent
+        pin[:s_eff].copy_(load2d, non_blocking=True)
+        ev.record()
+        for j, t in enumerate(targets):
+            self.pred_host[t] = (pin[j], ev)
+
+    def _stash_host(self, target: int) -> None:
+        """Issue a non-blocking D2H of ``target``'s predicted load into a pinned
+        per-target buffer and record a completion event. The controller consumes
+        it at hook (target-1); with prediction depth k >= 2 the copy was enqueued
+        k-1 layers of GPU work earlier, so the event is already complete and the
+        read costs ~0 (no queue drain). Buffers/events are reused across passes;
+        an entry is always rewritten (step target-k) before it is consumed
+        (hook target-1), so no cross-forward staleness."""
+        load = self.pred_load_by_layer.get(target)
+        if load is None or not load.is_cuda:
+            return
+        # DP-aware: under data parallelism each replica predicts from ITS OWN
+        # batch but all replicas share one physical map -> sum the load across
+        # the EP group so every rank's pinned prediction (and hence placement)
+        # is identical. Collective: every rank runs step() for every layer, so
+        # all ranks reach it in lock-step. No-op cost for pure-TP (equal loads).
+        if self._dp_reduce:
+            import torch.distributed as dist
+
+            from vllm.distributed.parallel_state import get_ep_group
+
+            dist.all_reduce(load, group=get_ep_group().device_group)
+        ent = self.pred_host.get(target)
+        if ent is None:
+            buf = torch.empty(
+                self.num_experts, dtype=torch.float32, pin_memory=True
+            )
+            self.pred_host[target] = ent = (buf, torch.cuda.Event())
+        buf, ev = ent
+        buf.copy_(load, non_blocking=True)
+        ev.record()
+
+    def _score(
+        self,
+        layer_idx: int,
+        pred_ids: torch.Tensor,
+        actual_ids: torch.Tensor,
+        scheme: str = "residual",
+        hop: int = 1,
+    ) -> None:
+        """Record per-token set recall@k + load-vector cosine for this layer."""
+        n_tok = actual_ids.shape[0]
+        if pred_ids.shape[0] != n_tok:
+            # Token count changed between layers (should not happen within a
+            # forward); skip rather than mis-align.
+            return
+        k = self.top_k
+        # Per-token set overlap: |pred ∩ actual| / k, averaged over tokens.
+        # Build boolean membership masks over experts and AND them.
+        pred_mask = torch.zeros(
+            n_tok, self.num_experts, dtype=torch.bool, device=actual_ids.device
+        )
+        act_mask = torch.zeros_like(pred_mask)
+        pred_mask.scatter_(1, pred_ids, True)
+        act_mask.scatter_(1, actual_ids, True)
+        overlap = (pred_mask & act_mask).sum(dim=1).float()  # [n_tok]
+        recall = (overlap / k).mean().item()
+
+        pred_load = pred_mask.sum(dim=0).float()
+        act_load = act_mask.sum(dim=0).float()
+        cos = torch.nn.functional.cosine_similarity(
+            pred_load, act_load, dim=0
+        ).item()
+
+        self._rec_pass.append(self._pass)
+        self._rec_layer.append(layer_idx)
+        self._rec_recall.append(recall)
+        self._rec_ntok.append(n_tok)
+        self._rec_cos.append(cos)
+        self._rec_hop.append(hop)
+        self._rec_scheme.append(0 if scheme == "residual" else 1)
+        self._pred_load.append(pred_load.to("cpu", dtype=torch.int32).numpy())
+        self._actual_load.append(act_load.to("cpu", dtype=torch.int32).numpy())
+
+        if self.flush_every > 0 and len(self._rec_recall) % self.flush_every == 0:
+            self.dump()
+
+    # -- output -----------------------------------------------------------
+    def summary(self) -> str:
+        if not self._rec_recall:
+            return "[dv] no records"
+        rec = np.asarray(self._rec_recall)
+        cos = np.asarray(self._rec_cos)
+        hop = np.asarray(self._rec_hop)
+        sch = np.asarray(self._rec_scheme)
+        lines = [f"[dv] k={self.k} records={len(rec)}"]
+        for s, name in ((0, "residual"), (1, "chained")):
+            for j in sorted(set(hop[sch == s].tolist())):
+                m = (sch == s) & (hop == j)
+                lines.append(
+                    f"  {name} hop={j}: recall@{self.top_k}={rec[m].mean():.3f} "
+                    f"load-cos={cos[m].mean():.3f} (n={int(m.sum())})"
+                )
+        return "\n".join(lines)
+
+    def dump(self) -> None:
+        if not self.dump_path or not self._rec_recall:
+            return
+        os.makedirs(os.path.dirname(self.dump_path) or ".", exist_ok=True)
+        np.savez(
+            self.dump_path,
+            pass_id=np.asarray(self._rec_pass, dtype=np.int64),
+            layer=np.asarray(self._rec_layer, dtype=np.int64),
+            recall=np.asarray(self._rec_recall, dtype=np.float32),
+            num_tokens=np.asarray(self._rec_ntok, dtype=np.int64),
+            load_cos=np.asarray(self._rec_cos, dtype=np.float32),
+            pred_load=np.stack(self._pred_load).astype(np.int32),
+            actual_load=np.stack(self._actual_load).astype(np.int32),
+            top_k=np.int64(self.top_k),
+            k=np.int64(self.k),
+            hop=np.asarray(self._rec_hop, dtype=np.int64),
+            scheme=np.asarray(self._rec_scheme, dtype=np.int64),
+        )
+        print(f"[dv] wrote {len(self._rec_recall)} records -> {self.dump_path}")
+
+
+# Module-global singleton (one engine/worker process).
+_HARNESS: DefaultVectorHarness | None = None
+
+
+def get_dv_harness() -> DefaultVectorHarness | None:
+    return _HARNESS
+
+
+def wire_dv_predictor(
+    layers,
+    *,
+    top_k: int,
+    num_experts: int,
+    renormalize: bool,
+    gate_attr: str,
+):
+    """Wire the DV-predictor harness onto a model's decoder layers (no-op unless
+    VLLM_DV_PREDICT=1). Call once from the model's ``Model.__init__`` after the
+    decoder layers are built; then add ``harness.step(layer_idx, residual,
+    moe_input)`` in the decoder forward right after the post-attention norm.
+
+    To support a NEW model you only set ``gate_attr`` -- the name of the router
+    module on ``layer.mlp`` ('gate' for Qwen3's ReplicatedLinear, 'router' for
+    gpt-oss's nn.Linear-with-bias) -- and the expert/top-k counts. Each MoE layer
+    registers its router plus the NEXT MoE layer's ``post_attention_layernorm`` +
+    router (the residual scheme predicts ``topk(h @ (norm_w ⊙ next_router_w))``).
+    Assumes ``layer.layer_idx``, ``layer.post_attention_layernorm`` exist and every
+    MoE layer has ``layer.mlp.<gate_attr>``.
+    """
+    harness = maybe_init_dv_harness(
+        top_k=top_k, renormalize=renormalize, num_experts=num_experts
+    )
+    if harness is None:
+        return None
+    moe = [
+        layer
+        for layer in layers
+        if hasattr(layer, "mlp") and hasattr(layer.mlp, gate_attr)
+    ]
+    # The harness keys by decoder layer_idx while the proactive controller and
+    # the EPLB maps key by MoE ordinal (enumerate(model.moe_layers)). These
+    # coincide only for all-MoE stacks -- refuse loudly on interleaved-dense
+    # models instead of silently mispredicting.
+    for pos, layer in enumerate(moe):
+        if layer.layer_idx != pos:
+            raise RuntimeError(
+                f"DV predictor assumes decoder layer_idx == MoE ordinal, but "
+                f"MoE layer #{pos} has layer_idx={layer.layer_idx} (dense "
+                f"interleave?). The harness/controller key spaces would "
+                f"diverge -- add an explicit index map before using this model."
+            )
+    for pos, layer in enumerate(moe):
+        nxt = moe[pos + 1] if pos + 1 < len(moe) else None
+        harness.register_layer(
+            layer.layer_idx,
+            gate=getattr(layer.mlp, gate_attr),
+            next_norm=nxt.post_attention_layernorm if nxt else None,
+            next_gate=getattr(nxt.mlp, gate_attr) if nxt else None,
+        )
+    return harness
+
+
+def maybe_init_dv_harness(
+    *, top_k: int, renormalize: bool, num_experts: int
+) -> DefaultVectorHarness | None:
+    """Build the singleton harness if ``VLLM_DV_PREDICT`` is set; else None."""
+    global _HARNESS
+    if os.environ.get("VLLM_DV_PREDICT", "0") != "1":
+        return None
+    if _HARNESS is not None:
+        return _HARNESS
+    # When the proactive controller consumes the predictions, EVERY EP rank needs
+    # them (each rank computes an identical placement, so the collective mover
+    # stays in lock-step). For accuracy-only diagnostic runs there is no
+    # controller, so activate on TP rank 0 only -- a single writer that records
+    # once and owns the dump path (else workers race/overwrite VLLM_DV_DUMP).
+    proactive = os.environ.get("VLLM_PROACTIVE_EPLB", "0") == "1"
+    if not proactive:
+        try:
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            if get_tensor_model_parallel_rank() != 0:
+                return None
+        except Exception:
+            pass  # offline / no distributed init -> assume single writer
+    # The residual scheme uses only model weights (M = norm_w ⊙ next_gate_w), so it
+    # needs NO default vectors -> VLLM_DV_BUFF_DIR is optional there (e.g. gpt-oss).
+    scheme = os.environ.get("VLLM_DV_SCHEME", "default_vector")
+    buff_dir = os.environ.get("VLLM_DV_BUFF_DIR", "")
+    if scheme != "residual" and (not buff_dir or not os.path.isdir(buff_dir)):
+        raise RuntimeError(
+            f"VLLM_DV_SCHEME={scheme} needs default vectors but VLLM_DV_BUFF_DIR is "
+            f"unset/invalid: {buff_dir!r} (use VLLM_DV_SCHEME=residual for none)"
+        )
+    if (proactive and scheme != "residual"
+            and (int(os.environ.get("VLLM_DV_K", "1")) > 1
+                 or int(os.environ.get("VLLM_DV_STRIDE", "1")) > 1)):
+        raise RuntimeError(
+            "Live multi-hop/batched prediction (VLLM_DV_K>1 or VLLM_DV_STRIDE>1 "
+            "under VLLM_PROACTIVE_EPLB) supports only VLLM_DV_SCHEME=residual "
+            "(the dv term is hop-1-only)."
+        )
+    _HARNESS = DefaultVectorHarness(
+        buff_dir=buff_dir,
+        top_k=top_k,
+        renormalize=renormalize,
+        num_experts=num_experts,
+        k=int(os.environ.get("VLLM_DV_K", "1")),
+        dump_path=os.environ.get("VLLM_DV_DUMP") or None,
+        # Under the proactive controller, skip the diagnostic host-copy scoring;
+        # only the GPU pred_load_by_layer is consumed.
+        record=(not proactive) and (os.environ.get("VLLM_DV_DUMP") is not None),
+    )
+    print(
+        f"[dv] default-vector harness on: buff_dir={buff_dir} "
+        f"top_k={top_k} renorm={renormalize} experts={num_experts} "
+        f"k={_HARNESS.k} record={_HARNESS.record} proactive={proactive}"
+    )
+    import atexit
+
+    atexit.register(lambda: (print(_HARNESS.summary()), _HARNESS.dump()))
+    return _HARNESS
+
+
+class DefaultVectorLoadPredictor:
+    """``LoadPredictor``-compatible view over the live default-vector harness.
+
+    ``predict(pass_id, layer, k)`` returns the harness's GPU-resident predicted
+    load for ``layer + k`` -- the bincount of the default-vector forward's
+    predicted top-k ids -- which ``MinMoveEplbPolicy`` consumes directly. Online
+    (no precompute): predictions exist only once the forward has reached the
+    predicting layer, so the controller must run live (``_precompute = False``).
+
+    Availability (k=1, the wired depth): at MoE layer ``i``'s expert pre-hook the
+    harness has already run its ``step`` for layers ``< i`` (sync, k=0 -> reads
+    ``[i]`` produced at step ``i-1``) and for layer ``i`` itself (overlap, k=1 ->
+    reads ``[i+1]`` produced at step ``i``, which runs just before ``self.mlp``).
+    Layer 0 has no predictor upstream -> uniform fallback = "balanced", so MinMove
+    leaves it unmoved.
+    """
+
+    def __init__(
+        self,
+        harness: DefaultVectorHarness,
+        num_moe_layers: int,
+        num_logical_experts: int,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.harness = harness
+        self.num_moe_layers = num_moe_layers
+        self.num_logical_experts = num_logical_experts
+        self.device = device
+
+    def predict(self, pass_id: int, layer: int, k: int) -> torch.Tensor:
+        target = min(layer + k, self.num_moe_layers - 1)
+        load = self.harness.pred_load_by_layer.get(target)
+        if load is None:
+            # No upstream prediction (e.g. layer 0) -> uniform load = balanced, so
+            # the min-move policy makes no move for this layer.
+            return torch.ones(self.num_logical_experts, device=self.device)
+        return load
+
+    def predict_pass(self, pass_id: int, k: int) -> torch.Tensor:
+        rows = [self.predict(pass_id, layer, k) for layer in range(self.num_moe_layers)]
+        return torch.stack(rows, dim=0)

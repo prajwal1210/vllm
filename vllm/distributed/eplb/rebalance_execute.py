@@ -6,8 +6,9 @@ The actual execution of the rearrangement.
 This involves the exchange of expert weights between GPUs.
 """
 
+import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -704,3 +705,288 @@ def _map_new_expert_indices_with_rank_mapping(
 
 
 __all__ = ["transfer_layer", "move_from_buffer", "TransferMetadata"]
+
+
+# ---------------------------------------------------------------------------
+# MoEInf proactive movers.
+#
+# The reactive path above plans and executes a layer's move in one call
+# (``move_to_buffer``). The proactive controller needs the two halves apart: the
+# plan is a pure function of (old_indices, new_indices, ep_rank) that can be
+# computed off the critical path (planner thread, or once for a whole oracle
+# trace), and the execution is replayed later against the live weights and a
+# ping-pong buffer on a side stream. The row/rank matching below is exactly the
+# one ``move_to_buffer`` performs, in the same order, so both paths are
+# interchangeable.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MovePlan:
+    """Precomputed plan for one layer's expert move (no tensor access)."""
+
+    transfer_metadata: TransferMetadata
+    old_indices: np.ndarray
+    local_copy_pairs: list[tuple[int, int]] = field(default_factory=list)
+    """(dst_row, src_local_row) weight -> buffer copies on this rank."""
+    send_pairs: list[tuple[int, int, int]] = field(default_factory=list)
+    """(src_row, dst_rank, expert_id); ranks are EP-group local."""
+    recv_pairs: list[tuple[int, int, int]] = field(default_factory=list)
+    """(dst_row, src_rank, expert_id); ranks are EP-group local."""
+
+    @property
+    def is_noop(self) -> bool:
+        return not (self.local_copy_pairs or self.send_pairs or self.recv_pairs)
+
+
+def plan_move(
+    num_local_experts: int,
+    old_indices: np.ndarray,
+    new_indices: np.ndarray,
+    ep_rank: int,
+) -> MovePlan:
+    """Planning half of ``move_to_buffer``: derive the local-copy / send / recv
+    plan from the old and new placement. Pure numpy; touches no weights."""
+    assert old_indices.shape == new_indices.shape
+    recv_primary_mask = np.zeros((num_local_experts,), dtype=np.bool_)
+    send_expert_ids = np.full((num_local_experts,), -1, dtype=np.int64)
+    send_src_rows = np.full((num_local_experts,), -1, dtype=np.int32)
+    recv_expert_ids = np.full((num_local_experts,), -1, dtype=np.int64)
+    recv_dst_rows = np.full((num_local_experts,), -1, dtype=np.int32)
+
+    base = ep_rank * num_local_experts
+    local_rows = np.arange(num_local_experts, dtype=np.int32)
+    local_global = base + local_rows
+    old_local_expert_ids = old_indices[local_global]
+    new_local_expert_ids = new_indices[local_global]
+
+    is_unchanged = old_local_expert_ids == new_local_expert_ids
+    new_valid = new_local_expert_ids != -1
+    can_recv_local = np.isin(
+        new_local_expert_ids, old_local_expert_ids, assume_unique=False
+    )
+    is_received_locally = np.logical_or(
+        is_unchanged, np.logical_and(new_valid, can_recv_local)
+    )
+
+    send_count = 0
+    valid_old = old_local_expert_ids != -1
+    if np.any(valid_old):
+        uniq_experts, first_idx = np.unique(
+            old_local_expert_ids[valid_old], return_index=True
+        )
+        src_rows = local_rows[valid_old][first_idx]
+        send_count = int(uniq_experts.shape[0])
+        send_expert_ids[:send_count] = uniq_experts
+        send_src_rows[:send_count] = src_rows
+
+    recv_count = 0
+    need_recv_mask = np.logical_and(~is_received_locally, new_valid)
+    if np.any(need_recv_mask):
+        desired_experts = new_local_expert_ids[need_recv_mask]
+        desired_dsts = local_rows[need_recv_mask]
+        uniq_recv_experts, uniq_indices = np.unique(desired_experts, return_index=True)
+        dst_rows = desired_dsts[uniq_indices]
+        recv_count = int(uniq_recv_experts.shape[0])
+        recv_expert_ids[:recv_count] = uniq_recv_experts
+        recv_dst_rows[:recv_count] = dst_rows
+        recv_primary_mask[dst_rows] = True
+
+    plan = MovePlan(
+        transfer_metadata=TransferMetadata(
+            is_unchanged=is_unchanged,
+            is_received_locally=is_received_locally,
+            recv_primary_mask=recv_primary_mask,
+            recv_count=recv_count,
+            recv_expert_ids=recv_expert_ids,
+            recv_dst_rows=recv_dst_rows,
+        ),
+        old_indices=old_indices,
+    )
+
+    # 1. Local buffer copies (dst_row, src_local_row)
+    eligible_local_buffer_mask = np.logical_and(~is_unchanged, is_received_locally)
+    if bool(eligible_local_buffer_mask.any()) and send_count > 0:
+        expert_to_src_map = dict(
+            zip(send_expert_ids[:send_count], send_src_rows[:send_count])
+        )
+        for dst in np.nonzero(eligible_local_buffer_mask)[0].tolist():
+            src_local = expert_to_src_map.get(new_local_expert_ids[dst], -1)
+            if src_local != -1:
+                plan.local_copy_pairs.append((int(dst), int(src_local)))
+
+    # 2. Sends (src_row, dst_rank, expert)
+    if send_count > 0:
+        experts = send_expert_ids[:send_count]
+        srcs = send_src_rows[:send_count]
+        order = np.argsort(experts, kind="stable")
+        experts, srcs = experts[order], srcs[order]
+        send_map, recv_map = get_ep_ranks_with_experts_batch(
+            experts, num_local_experts, old_indices, new_indices
+        )
+        for expert, src in zip(experts.tolist(), srcs.tolist()):
+            ranks_to_send = send_map[expert]
+            ranks_to_recv = recv_map[expert]
+            if not ranks_to_send or not ranks_to_recv:
+                continue
+            num_dst_per_sender = len(ranks_to_recv) // len(ranks_to_send)
+            sender_pos = ranks_to_send.index(ep_rank)
+            recv_begin = sender_pos * num_dst_per_sender
+            recv_ranks = ranks_to_recv[recv_begin : recv_begin + num_dst_per_sender]
+            remainder_start = len(ranks_to_send) * num_dst_per_sender
+            recver_pos = remainder_start + sender_pos
+            if recver_pos < len(ranks_to_recv):
+                recv_ranks.append(ranks_to_recv[recver_pos])
+            for dst in recv_ranks:
+                plan.send_pairs.append((int(src), int(dst), int(expert)))
+
+    # 3. Recvs (dst_row, src_rank, expert)
+    if recv_count > 0:
+        experts = recv_expert_ids[:recv_count]
+        dsts = recv_dst_rows[:recv_count]
+        order = np.argsort(experts, kind="stable")
+        experts, dsts = experts[order], dsts[order]
+        send_map, recv_map = get_ep_ranks_with_experts_batch(
+            experts, num_local_experts, old_indices, new_indices
+        )
+        for expert, dst in zip(experts.tolist(), dsts.tolist()):
+            ranks_to_send = send_map[expert]
+            ranks_to_recv = recv_map[expert]
+            if not ranks_to_send or not ranks_to_recv:
+                continue
+            num_dst_per_sender = len(ranks_to_recv) // len(ranks_to_send)
+            recver_pos = ranks_to_recv.index(ep_rank)
+            remainder_start = len(ranks_to_send) * num_dst_per_sender
+            if recver_pos < remainder_start:
+                src = ranks_to_send[recver_pos // num_dst_per_sender]
+            else:
+                src = ranks_to_send[recver_pos - remainder_start]
+            plan.recv_pairs.append((int(dst), int(src), int(expert)))
+    return plan
+
+
+def execute_move_plan(
+    plan: MovePlan,
+    expert_weights: Sequence[torch.Tensor],
+    expert_weights_buffers: Sequence[torch.Tensor],
+    communicator: EplbCommunicator,
+    layer_idx: int = 0,
+) -> TransferMetadata:
+    """Execution half: replay a plan against the live weights and buffers.
+
+    Local weight->buffer copies run on the CURRENT stream; the P2P transfer runs
+    on the communicator's stream (``TorchDistNcclEplbCommunicator(ep_group,
+    cuda_stream)``), so a side-stream communicator overlaps the transfer with
+    compute exactly like the original fork's ``batch_isend_irecv`` on a stream.
+
+    ``VLLM_PROACTIVE_NO_TRANSFER=1`` skips the cross-rank transfer (timing-only
+    diagnostic; output is garbage) to isolate the transfer's wall cost.
+    """
+    expert_weights = list(expert_weights)
+    for dst, src in plan.local_copy_pairs:
+        for w, b in zip(expert_weights, expert_weights_buffers):
+            b[dst].copy_(w[src], non_blocking=True)
+
+    if os.environ.get("VLLM_PROACTIVE_NO_TRANSFER") != "1":
+        communicator.set_transfer_context(plan.old_indices, layer_idx)
+        for src, dst_rank, expert in plan.send_pairs:
+            communicator.add_send([w[src] for w in expert_weights], dst_rank, expert)
+        for dst, src_rank, expert in plan.recv_pairs:
+            communicator.add_recv(
+                [b[dst] for b in expert_weights_buffers], src_rank, expert
+            )
+        communicator.execute()
+    return plan.transfer_metadata
+
+
+# ---------------------------------------------------------------------------
+# Copy-engine peer-pull mover (MoEInf, VLLM_PROACTIVE_CE_MOVER=1)
+#
+# Replaces the NCCL P2P transfer with direct cross-GPU peer copies: each rank
+# PULLS its incoming experts straight from the source rank's weight tensors
+# into its own staging buffer via cross-device ``copy_`` (cudaMemcpyPeerAsync
+# -> DMA copy engines under NVLink peer access; ~zero SM footprint, unlike
+# NCCL's SM-resident send/recv kernels). Peer weight tensors are shared once
+# at setup through CUDA IPC (torch.multiprocessing reductions) -- intra-node
+# only, and requires workers to have all node GPUs visible. Falls back to the
+# NCCL path (returns None) when sharing/rebuilding fails, e.g. across nodes.
+#
+# ORDERING ASSUMPTION (documented): a pull for layer t is enqueued at hook(t-1)
+# and executes during layer t-1's compute; the source overwrites its own layer-t
+# slots no earlier than its apply at hook(t). Per-layer combine collectives
+# bound cross-rank GPU skew to well under one layer, so the read completes
+# before the overwrite. If corruption is ever observed, harden with
+# interprocess events (torch.cuda.Event(interprocess=True)) source-side.
+# ---------------------------------------------------------------------------
+
+
+def plan_pulls(
+    transfer_metadata: TransferMetadata,
+    old_indices: np.ndarray,
+    num_local_experts: int,
+) -> list[tuple[int, int, int]]:
+    """Derive (dst_local_row, src_rank, src_local_row) pull triples from a plan's
+    recv metadata (rows consistent with ``move_from_buffer``). Deterministic on
+    every rank; no-redundancy regime (each expert has one source slot)."""
+    pulls = []
+    for i in range(transfer_metadata.recv_count):
+        e = int(transfer_metadata.recv_expert_ids[i])
+        dst = int(transfer_metadata.recv_dst_rows[i])
+        s = int(np.nonzero(old_indices == e)[0][0])
+        pulls.append((dst, s // num_local_experts, s % num_local_experts))
+    return pulls
+
+
+class CEMover:
+    """Holds IPC-rebuilt views of every peer rank's per-layer expert weights.
+
+    ``setup`` is collective (all_gather_object on the EP group). Returns None
+    (caller keeps the NCCL path) if IPC sharing is unsupported in the current
+    allocator / visibility configuration.
+    """
+
+    def __init__(self, peer_weights, ep_rank: int):
+        # peer_weights[layer][rank] = list of weight tensors (None for self)
+        self.peer_weights = peer_weights
+        self.ep_rank = ep_rank
+
+    @classmethod
+    def setup(cls, expert_weights, ep_group: ProcessGroup):
+        """expert_weights: model.expert_weights -- [layer][kind] tensors."""
+        from torch.multiprocessing.reductions import reduce_tensor
+
+        rank = ep_group.rank()
+        world = ep_group.size()
+        try:
+            mine = [[reduce_tensor(w) for w in layer_ws] for layer_ws in expert_weights]
+        except Exception as e:  # allocator without IPC support etc.
+            logger.warning("CE mover disabled (share failed): %s", e)
+            return None
+        gathered: list = [None] * world
+        torch.distributed.all_gather_object(gathered, mine, group=ep_group)
+        try:
+            peer_weights = []
+            for layer in range(len(expert_weights)):
+                per_rank = []
+                for r in range(world):
+                    if r == rank:
+                        per_rank.append(None)
+                    else:
+                        per_rank.append([fn(*args) for fn, args in gathered[r][layer]])
+                peer_weights.append(per_rank)
+        except Exception as e:  # peer GPU not visible in this process etc.
+            logger.warning("CE mover disabled (rebuild failed): %s", e)
+            return None
+        logger.info("CE mover ready: peer weights mapped for %d ranks", world)
+        return cls(peer_weights, rank)
+
+    def execute_pulls(self, layer: int, pulls: list, buffers) -> None:
+        """Enqueue the peer pulls for one layer on the CALLER's current stream
+        (call inside a side-stream context). Cross-device copy_ -> copy-engine
+        DMA; writes only the local staging buffers."""
+        per_rank = self.peer_weights[layer]
+        for dst, src_rank, src_row in pulls:
+            if src_rank == self.ep_rank:
+                continue  # local relabels are handled by local_copy_pairs
+            for b, w in zip(buffers, per_rank[src_rank]):
+                b[dst].copy_(w[src_row], non_blocking=True)
