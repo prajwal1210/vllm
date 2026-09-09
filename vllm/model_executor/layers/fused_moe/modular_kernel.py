@@ -1509,7 +1509,15 @@ class FusedMoEKernelModularImpl:
         Returns:
         - torch.Tensor: The output tensor after applying the MoE layer.
         """
-        output = torch.empty_like(hidden_states)
+        # Experts classes that emit an UNPADDED hidden dim (TRT-LLM MXFP4 modular:
+        # gpt-oss 2880 inside a 3072-padded input) declare hidden_dim_unpadded; size
+        # the output to match, or the NoOP finalize copy fails with a shape mismatch
+        # (only reachable with EPLB, which forces the modular kernel).
+        out_dim = getattr(self.fused_experts, "hidden_dim_unpadded", None)
+        if out_dim is not None and 0 < out_dim < hidden_states.shape[-1]:
+            output = hidden_states.new_empty((*hidden_states.shape[:-1], out_dim))
+        else:
+            output = torch.empty_like(hidden_states)
 
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:

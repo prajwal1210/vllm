@@ -95,6 +95,30 @@ class EplbCommunicator(ABC):
             logger.info("Initialized EPLB communicator: %s.", self.__class__.__name__)
 
 
+_NCCL_UNSUPPORTED_DTYPES = tuple(
+    getattr(torch, name)
+    for name in (
+        "float8_e8m0fnu",
+        "float8_e4m3fn",
+        "float8_e4m3fnuz",
+        "float8_e5m2",
+        "float8_e5m2fnuz",
+        "float4_e2m1fn_x2",
+    )
+    if hasattr(torch, name)
+)
+
+
+def _nccl_safe(t: torch.Tensor) -> torch.Tensor:
+    """View tensors of dtypes the NCCL process group rejects (MXFP4 e8m0 block
+    scales, fp8 scales) as raw bytes. Expert rows are contiguous slices, so the
+    view is free; the receive buffer is viewed the same way, so bytes land in the
+    right place with the original dtype intact."""
+    if t.dtype in _NCCL_UNSUPPORTED_DTYPES:
+        return t.contiguous().view(torch.uint8)
+    return t
+
+
 class TorchDistNcclEplbCommunicator(EplbCommunicator):
     """EPLB communicator backed by torch.distributed isend/irecv."""
 
@@ -118,7 +142,7 @@ class TorchDistNcclEplbCommunicator(EplbCommunicator):
             self._p2p_ops.append(
                 P2POp(
                     torch.distributed.isend,
-                    tensor,
+                    _nccl_safe(tensor),
                     dst_rank,
                     self._ep_group,
                 )
@@ -134,7 +158,7 @@ class TorchDistNcclEplbCommunicator(EplbCommunicator):
             self._p2p_ops.append(
                 P2POp(
                     torch.distributed.irecv,
-                    tensor,
+                    _nccl_safe(tensor),
                     src_rank,
                     self._ep_group,
                 )
