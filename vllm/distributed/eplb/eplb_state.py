@@ -747,6 +747,8 @@ class EplbState:
 
         # MoEInf: static-balance baseline (needs the communicator/buffers above).
         self._apply_static_balance_map(model_state)
+        if self.proactive_enabled and self.proactive_mode == "per_layer_sync":
+            self._warmup_move_group(get_eplb_group().device_group, None)
         # Overlap setup needs model.expert_weights (populated by set_eplb_state
         # above). Done once, on the first model.
         if self.proactive_mode == "per_layer_overlap" and self._move_group is None:
@@ -1074,6 +1076,33 @@ class EplbState:
             "Registered proactive per-layer hooks on %d MoE layers", len(moe_layers)
         )
 
+    def _warmup_move_group(self, group, stream: torch.cuda.Stream | None) -> None:
+        """Eagerly create the NCCL communicator of ``group`` with EVERY rank present.
+
+        torch's batched P2P lazily creates the group communicator on first use, and
+        that creation is a collective: a rank whose first move plan has no send and
+        no recv never calls into NCCL, so the other ranks hang inside their first
+        ``batch_isend_irecv`` (observed on GB300 at the very first proactive move,
+        all ranks agreeing on the placement). A tiny all-reduce plus a one-slot
+        ring send/recv on the move stream initialises everything up front.
+        Collective: called from add_model on all ranks."""
+        rank, world = group.rank(), group.size()
+        warm = torch.zeros(1, device=self.device)
+        torch.distributed.all_reduce(warm, group=group)
+        if world > 1:
+            from torch.distributed import P2POp, batch_isend_irecv
+
+            send = torch.zeros(1, device=self.device)
+            recv = torch.empty(1, device=self.device)
+            ops = [
+                P2POp(torch.distributed.isend, send, (rank + 1) % world, group),
+                P2POp(torch.distributed.irecv, recv, (rank - 1) % world, group),
+            ]
+            with torch.cuda.stream(stream):
+                for req in batch_isend_irecv(ops):
+                    req.wait()
+        torch.cuda.synchronize()
+
     def _setup_proactive_overlap(self, model: MixtureOfExperts) -> None:
         """Create the dedicated move communicator, side stream and ping-pong
         buffers for overlapped per-layer movement (k>=1)."""
@@ -1094,6 +1123,18 @@ class EplbState:
         self._move_comm = TorchDistNcclEplbCommunicator(
             self._move_group, cuda_stream=self._move_stream
         )
+        self._warmup_move_group(self._move_group, self._move_stream)
+        # VLLM_PROACTIVE_DEBUG=1: per-rank plan digests at issue time (to catch
+        # rank-divergent placements = collective deadlock) and a Python stack dump
+        # of every thread every 120 s (to see where a hung rank sits).
+        self._debug = os.environ.get("VLLM_PROACTIVE_DEBUG", "0") == "1"
+        if self._debug:
+            import faulthandler
+            import sys
+
+            faulthandler.dump_traceback_later(120, repeat=True, file=sys.stderr)
+            logger.info("PROACTIVE debug on: rank %d/%d", self._move_group.rank(),
+                        self._move_group.size())
         first = list(model.expert_weights[0])
         # Need >= k+1 buffers: a move issued at layer i lives until applied at
         # layer i+k, so up to k+1 moves are in flight. With only 2 buffers, moves
@@ -1539,6 +1580,14 @@ class EplbState:
                 return
             new_np, plan, nmoved = res
             self._fwd_moved = getattr(self, "_fwd_moved", 0) + nmoved
+            if getattr(self, "_debug", False):
+                logger.info(
+                    "PROACTIVE dbg issue L%d: moved=%d digest=%d sends=%d recvs=%d "
+                    "local=%d",
+                    target_layer, nmoved,
+                    int((new_np.astype(np.int64) * np.arange(new_np.shape[0])).sum()),
+                    len(plan.send_pairs), len(plan.recv_pairs), len(plan.local_copy_pairs),
+                )
             # H2D of the tiny new map row is async; consumed by _apply_move.
             new_phy2log_gpu = torch.from_numpy(new_np).to(
                 self.device, non_blocking=True
@@ -1562,6 +1611,9 @@ class EplbState:
                     self._inflight[target_layer] = None
                     return
                 plan = plan_move(num_local, old_np, new_np, self._move_group.rank())
+            self._fwd_moved = getattr(self, "_fwd_moved", 0) + int(
+                (old_np != new_np).sum()
+            )
         else:
             new_phy2log, old_np, new_np, _pred = self._compute_placement(
                 model_state, source_layer, target_layer, return_pred=True
