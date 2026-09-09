@@ -94,6 +94,10 @@ from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
+_DP_FINISH_SYNC_INTERVAL = max(
+    1, int(os.environ.get("VLLM_DP_FINISH_SYNC_INTERVAL", "32"))
+)
+
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
@@ -2169,9 +2173,15 @@ class DPEngineCoreProc(EngineCoreProc):
         raise SystemExit
 
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
-        # Optimization - only perform finish-sync all-reduce every 32 steps.
+        # Optimization - only perform finish-sync all-reduce every N steps
+        # (upstream: 32). MoEInf: every idle step between two syncs is a DP dummy
+        # forward padded to the peers' token count, i.e. as expensive as a real
+        # forward. Offline benchmarks issue short generate() calls, so each one paid
+        # up to 31 dummy forwards (EP8 ran 25x slower than EP4 here, 38x on
+        # Perlmutter, both misattributed to the fabric). VLLM_DP_FINISH_SYNC_INTERVAL=1
+        # syncs every step (one tiny gloo all-reduce); offline_mn.sh sets it.
         self.step_counter += 1
-        if self.step_counter % 32 != 0:
+        if self.step_counter % _DP_FINISH_SYNC_INTERVAL != 0:
             return True
 
         has_unfinished, pause_consensus = ParallelConfig.sync_dp_state(
