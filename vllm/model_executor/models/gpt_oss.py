@@ -10,6 +10,7 @@ from transformers import GptOssConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
+from vllm.distributed.eplb.dv_predictor import get_dv_harness, wire_dv_predictor
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -52,6 +53,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionType
 
 from .interfaces import (
+    MixtureOfExperts,
     EagleModelMixin,
     SupportsEagle,
     SupportsEagle3,
@@ -61,6 +63,7 @@ from .interfaces import (
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    PPMissingLayer,
     extract_layer_index,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
@@ -191,6 +194,8 @@ class MLPBlock(torch.nn.Module):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         parallel_config = vllm_config.parallel_config
+        eplb_config = parallel_config.eplb_config
+        self.enable_eplb = parallel_config.enable_eplb
 
         self.is_sequence_parallel = (
             parallel_config.use_sequence_parallel_moe
@@ -198,6 +203,14 @@ class MLPBlock(torch.nn.Module):
         )
 
         self.layer_idx = layer_idx
+        # MoEInf: EPLB bookkeeping (mirrors qwen3_moe.py). gpt-oss has no shared
+        # experts and every decoder layer is an MoE layer.
+        self.n_routed_experts = config.num_local_experts
+        self.n_logical_experts = self.n_routed_experts
+        self.n_redundant_experts = eplb_config.num_redundant_experts
+        self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
+        self.ep_size = get_ep_group().world_size
+        self.n_local_physical_experts = self.n_physical_experts // self.ep_size
         self.num_experts = config.num_local_experts
         self.hidden_size = config.hidden_size
         self.experts_per_token = config.num_experts_per_tok
@@ -223,6 +236,8 @@ class MLPBlock(torch.nn.Module):
             has_bias=True,
             activation="swigluoai",
             is_sequence_parallel=self.is_sequence_parallel,
+            enable_eplb=self.enable_eplb,
+            num_redundant_experts=self.n_redundant_experts,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -287,6 +302,10 @@ class TransformerBlock(torch.nn.Module):
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        # MoEInf default-vector predictor (no-op unless VLLM_DV_PREDICT=1).
+        _dv = get_dv_harness()
+        if _dv is not None and getattr(self, "dv_key", None) is not None:
+            _dv.step(self.dv_key, residual, hidden_states)
         output = self.mlp(hidden_states)
         return output, residual
 
@@ -320,6 +339,16 @@ class GptOssModel(nn.Module, EagleModelMixin):
             prefix=f"{prefix}.layers",
         )
         self.norm = RMSNorm(self.config.hidden_size, eps=1e-5)
+        # MoEInf DV predictor (no-op unless VLLM_DV_PREDICT=1). gpt-oss's router is
+        # `mlp.router` (ReplicatedLinear WITH bias); num_local_experts is the GLOBAL
+        # expert count. The residual scheme needs no default vectors.
+        wire_dv_predictor(
+            self.layers,
+            top_k=self.config.num_experts_per_tok,
+            num_experts=self.config.num_local_experts,
+            renormalize=True,
+            gate_attr="router",
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], self.config.hidden_size
         )
@@ -1168,7 +1197,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
 
 class GptOssForCausalLM(
-    nn.Module, SupportsPP, SupportsEagle, SupportsEagle3, SupportsLoRA
+    nn.Module, SupportsPP, SupportsEagle, SupportsEagle3, SupportsLoRA, MixtureOfExperts
 ):
     is_3d_moe_weight: bool = True
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
@@ -1224,6 +1253,45 @@ class GptOssForCausalLM(
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+
+        # MoEInf: MixtureOfExperts / EPLB metadata. Every gpt-oss decoder layer is
+        # an MoE layer; there are no shared experts.
+        self.expert_weights = []
+        self.moe_layers = []
+        example_layer = None
+        for layer in self.model.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue
+            example_layer = layer.mlp
+            self.moe_layers.append(layer.mlp.experts)
+        if example_layer is None:
+            raise RuntimeError("No gpt-oss MoE layer found in model.layers.")
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_expert_groups = 1
+        self.num_shared_experts = 0
+        self.num_logical_experts = example_layer.n_logical_experts
+        self.num_physical_experts = example_layer.n_physical_experts
+        self.num_local_physical_experts = example_layer.n_local_physical_experts
+        self.num_routed_experts = example_layer.n_routed_experts
+        self.num_redundant_experts = example_layer.n_redundant_experts
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        assert self.num_local_physical_experts == num_local_physical_experts
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for layer in self.model.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue
+            mlp = layer.mlp
+            mlp.n_local_physical_experts = num_local_physical_experts
+            mlp.n_physical_experts = num_physical_experts
+            mlp.n_redundant_experts = self.num_redundant_experts
+            mlp.experts.update_expert_map()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

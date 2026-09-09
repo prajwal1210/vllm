@@ -29,6 +29,7 @@ from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
+from vllm.distributed.eplb.dv_predictor import get_dv_harness, wire_dv_predictor
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.attention import Attention
@@ -366,6 +367,11 @@ class NemotronHMoEDecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.norm(hidden_states, residual)
 
+        # MoEInf default-vector predictor (no-op unless VLLM_DV_PREDICT=1). Keyed by
+        # MoE ordinal (dv_key), not layer_idx: Mamba/attention layers interleave.
+        _dv = get_dv_harness()
+        if _dv is not None and getattr(self, "dv_key", None) is not None:
+            _dv.step(self.dv_key, residual, hidden_states)
         hidden_states = self.mixer(hidden_states)
         return hidden_states, residual
 
@@ -607,6 +613,19 @@ class NemotronHModel(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(config.hybrid_override_pattern), get_layer, prefix=f"{prefix}.layers"
         )
+        # MoEInf DV predictor (no-op unless VLLM_DV_PREDICT=1). Nemotron-H MoE layers
+        # are `layer.mixer` (NemotronHMoE) with a sigmoid+bias `gate`; the norm feeding
+        # the MoE block is `layer.norm`. Only 'E' layers are wired.
+        if self.has_moe:
+            wire_dv_predictor(
+                self.layers,
+                top_k=config.num_experts_per_tok,
+                num_experts=config.n_routed_experts,
+                renormalize=config.norm_topk_prob,
+                gate_attr="gate",
+                mlp_attr="mixer",
+                norm_attr="norm",
+            )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )

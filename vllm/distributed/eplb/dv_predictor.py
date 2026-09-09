@@ -232,6 +232,14 @@ class DefaultVectorHarness:
         self.next_M: dict[int, torch.Tensor] = {}     # [H, E] per layer
         self.next_dvM: dict[int, torch.Tensor] = {}   # [E, E] per layer
         self.next_bias: dict[int, torch.Tensor | None] = {}  # next router bias [E]
+        # Router scoring per layer: "softmax" (Qwen3/gpt-oss: topk over logits, plus
+        # an additive router bias for gpt-oss) or "sigmoid" (Nemotron-3: topk over
+        # sigmoid(logits) + e_score_correction_bias). Sigmoid is not scale-invariant,
+        # so the RMSNorm scalar rinv is mandatory there.
+        self.scoring: dict[int, str] = {}
+        self.score_bias: dict[int, torch.Tensor | None] = {}
+        self.next_scoring: dict[int, str] = {}
+        self.next_score_bias: dict[int, torch.Tensor | None] = {}
         self._ones: torch.Tensor | None = None        # scatter_add src for load hist
         # Periodic flush: the harness lives in a TP-worker process whose atexit
         # does not reliably fire on worker kill (see project gotchas), so write
@@ -300,7 +308,13 @@ class DefaultVectorHarness:
             )
             self.default_vect[layer_idx] = dv
         self.gate[layer_idx] = gate
+        sb = getattr(gate, "e_score_correction_bias", None)
+        self.scoring[layer_idx] = "sigmoid" if sb is not None else "softmax"
+        self.score_bias[layer_idx] = sb
         if next_norm is not None and next_gate is not None:
+            nsb = getattr(next_gate, "e_score_correction_bias", None)
+            self.next_scoring[layer_idx] = "sigmoid" if nsb is not None else "softmax"
+            self.next_score_bias[layer_idx] = nsb
             self.next_norm[layer_idx] = next_norm
             self.next_gate[layer_idx] = next_gate
             # Pull the RMSNorm weight + eps for the fused add-rmsnorm kernel
@@ -368,7 +382,9 @@ class DefaultVectorHarness:
         # targeting this layer against its actual routing (host copies, so off
         # the proactive path), then predict layers +1..+k with both schemes.
         if self.record:
-            _, ids = _route_topk(logits, self.top_k, renormalize=False)
+            _, ids = _route_topk(
+                self._actual_scores(layer_idx, logits), self.top_k, renormalize=False
+            )
             for key in [k for k in self._pending if k[0] == layer_idx]:
                 self._score(layer_idx, self._pending.pop(key), ids,
                             scheme=key[1], hop=key[2])
@@ -430,12 +446,26 @@ class DefaultVectorHarness:
         """If the next router has a bias (gpt-oss), the RMSNorm per-row scalar is
         NOT droppable (it scales x@M against the constant bias) -> apply
         ``rinv·(x@M) + bias`` with rinv from the (approximate) residual ``x``."""
+        if self.next_scoring.get(src_layer) == "sigmoid":
+            # Nemotron-style router: scores = sigmoid(logits) + correction bias,
+            # top-k over the scores. rinv restores the true logits scale.
+            eps = self.next_norm_eps[src_layer]
+            rinv = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
+            sb = self.next_score_bias[src_layer]
+            return torch.sigmoid(logits_n.float() * rinv) + sb.float()
         bias = self.next_bias.get(src_layer)
         if bias is None:
             return logits_n
         eps = self.next_norm_eps[src_layer]
         rinv = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
         return (logits_n.float() * rinv + bias.float()).to(logits_n.dtype)
+
+    def _actual_scores(self, layer_idx: int, logits: torch.Tensor) -> torch.Tensor:
+        """The CURRENT layer's routing scores from its real gate logits, so the
+        recorded 'actual' top-k set matches the model's selection rule."""
+        if self.scoring.get(layer_idx) == "sigmoid":
+            return torch.sigmoid(logits.float()) + self.score_bias[layer_idx].float()
+        return logits
 
     def _scatter_w(
         self, w: torch.Tensor, ids: torch.Tensor, like: torch.Tensor
@@ -541,6 +571,11 @@ class DefaultVectorHarness:
         s = self.stride
         t0 = layer_idx + self.k
         targets = [t for t in range(t0, t0 + s) if (t - 1) in self.next_norm]
+        if any(self.next_scoring.get(t - 1) == "sigmoid" for t in targets):
+            raise NotImplementedError(
+                "VLLM_DV_STRIDE>1 is not wired for sigmoid+bias routers "
+                "(Nemotron); use the default stride=1."
+            )
         if not targets:
             return
         s_eff = len(targets)
@@ -731,49 +766,57 @@ def wire_dv_predictor(
     num_experts: int,
     renormalize: bool,
     gate_attr: str,
+    mlp_attr: str = "mlp",
+    norm_attr: str = "post_attention_layernorm",
 ):
     """Wire the DV-predictor harness onto a model's decoder layers (no-op unless
     VLLM_DV_PREDICT=1). Call once from the model's ``Model.__init__`` after the
-    decoder layers are built; then add ``harness.step(layer_idx, residual,
-    moe_input)`` in the decoder forward right after the post-attention norm.
+    decoder layers are built; then, in the MoE decoder layer's forward right after
+    the pre-MoE norm, add::
 
-    To support a NEW model you only set ``gate_attr`` -- the name of the router
-    module on ``layer.mlp`` ('gate' for Qwen3's ReplicatedLinear, 'router' for
-    gpt-oss's nn.Linear-with-bias) -- and the expert/top-k counts. Each MoE layer
-    registers its router plus the NEXT MoE layer's ``post_attention_layernorm`` +
-    router (the residual scheme predicts ``topk(h @ (norm_w ⊙ next_router_w))``).
-    Assumes ``layer.layer_idx``, ``layer.post_attention_layernorm`` exist and every
-    MoE layer has ``layer.mlp.<gate_attr>``.
+        _dv = get_dv_harness()
+        if _dv is not None and getattr(self, "dv_key", None) is not None:
+            _dv.step(self.dv_key, residual, hidden_states)
+
+    To support a NEW model you set ``gate_attr`` (the router module on the MoE
+    block: 'gate' for Qwen3/Nemotron-3, 'router' for gpt-oss), ``mlp_attr`` (the
+    MoE block attribute on the decoder layer: 'mlp', or 'mixer' for Nemotron-H)
+    and ``norm_attr`` (the norm feeding the MoE block: 'post_attention_layernorm',
+    or 'norm' for Nemotron-H), plus the expert/top-k counts. A decoder layer is an
+    MoE layer iff its ``mlp_attr`` module has both ``gate_attr`` and ``experts``.
+
+    Every harness key is the **MoE ordinal** (enumerate(model.moe_layers)), which
+    is what the proactive controller and the EPLB maps use; the ordinal is stamped
+    on the layer as ``layer.dv_key``. For all-MoE stacks it equals ``layer_idx``;
+    for interleaved models (Nemotron-3: Mamba/attention between MoE layers) the
+    two differ and only the ordinal is correct.
     """
     harness = maybe_init_dv_harness(
         top_k=top_k, renormalize=renormalize, num_experts=num_experts
     )
     if harness is None:
         return None
-    moe = [
-        layer
-        for layer in layers
-        if hasattr(layer, "mlp") and hasattr(layer.mlp, gate_attr)
-    ]
-    # The harness keys by decoder layer_idx while the proactive controller and
-    # the EPLB maps key by MoE ordinal (enumerate(model.moe_layers)). These
-    # coincide only for all-MoE stacks -- refuse loudly on interleaved-dense
-    # models instead of silently mispredicting.
+
+    def _moe_block(layer):
+        blk = getattr(layer, mlp_attr, None)
+        if blk is not None and hasattr(blk, gate_attr) and hasattr(blk, "experts"):
+            return blk
+        return None
+
+    moe = [layer for layer in layers if _moe_block(layer) is not None]
+    if not moe:
+        raise RuntimeError(
+            f"DV predictor: no MoE layers found (mlp_attr={mlp_attr!r}, "
+            f"gate_attr={gate_attr!r})."
+        )
     for pos, layer in enumerate(moe):
-        if layer.layer_idx != pos:
-            raise RuntimeError(
-                f"DV predictor assumes decoder layer_idx == MoE ordinal, but "
-                f"MoE layer #{pos} has layer_idx={layer.layer_idx} (dense "
-                f"interleave?). The harness/controller key spaces would "
-                f"diverge -- add an explicit index map before using this model."
-            )
-    for pos, layer in enumerate(moe):
+        layer.dv_key = pos
         nxt = moe[pos + 1] if pos + 1 < len(moe) else None
         harness.register_layer(
-            layer.layer_idx,
-            gate=getattr(layer.mlp, gate_attr),
-            next_norm=nxt.post_attention_layernorm if nxt else None,
-            next_gate=getattr(nxt.mlp, gate_attr) if nxt else None,
+            pos,
+            gate=getattr(_moe_block(layer), gate_attr),
+            next_norm=getattr(nxt, norm_attr) if nxt is not None else None,
+            next_gate=getattr(_moe_block(nxt), gate_attr) if nxt is not None else None,
         )
     return harness
 

@@ -33,6 +33,7 @@ from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.distributed.eplb.dv_predictor import get_dv_harness, wire_dv_predictor
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -425,6 +426,11 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        # MoEInf default-vector predictor (no-op unless VLLM_DV_PREDICT=1). `residual`
+        # is the post-attention residual h; `hidden_states` is the MoE input norm(h).
+        _dv = get_dv_harness()
+        if _dv is not None and getattr(self, "dv_key", None) is not None:
+            _dv.step(self.dv_key, residual, hidden_states)
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
@@ -475,6 +481,15 @@ class Qwen3MoeModel(nn.Module, EagleModelMixin):
             prefix=f"{prefix}.layers",
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # MoEInf DV predictor (no-op unless VLLM_DV_PREDICT=1). Qwen3's router is
+        # `mlp.gate` (ReplicatedLinear, no bias).
+        wire_dv_predictor(
+            self.layers,
+            top_k=config.num_experts_per_tok,
+            num_experts=config.num_experts,
+            renormalize=getattr(config, "norm_topk_prob", True),
+            gate_attr="gate",
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
