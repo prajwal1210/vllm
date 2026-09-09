@@ -205,6 +205,19 @@ class NemotronHMoE(nn.Module):
                 disable_tp=self.is_sequence_parallel,
                 prefix=f"{prefix}.fc2_latent_proj",
             )
+            # Without a bias and without input quantization this projection is a
+            # plain linear map, so it commutes with the tensor-parallel sum:
+            #     sum_r fc2(x_r) == fc2(sum_r x_r)
+            # That lets MoERunner skip the all-reduce in latent space and reduce
+            # once after the transform instead, which is the single-collective
+            # behaviour this model had before latent-MoE support was added.
+            # Both exclusions are load-bearing: a bias breaks it because
+            #     sum_r (W x_r + b) == W sum_r x_r + R*b != W sum_r x_r + b
+            # and dynamic input quantization breaks it because each rank would
+            # quantize a different partial sum with a different scale.
+            self.fc2_latent_proj.reduce_commutative = (
+                not config.mlp_bias and quant_config is None
+            )
         else:
             self.fc1_latent_proj = None
             self.fc2_latent_proj = None

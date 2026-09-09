@@ -280,6 +280,16 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
     so_params = sampling_params.structured_outputs
 
     if so_params.regex:
+        # A NUL byte drives xgrammar's native RegexConverter to index past the
+        # end of an empty codepoint vector and segfault. That is an uncatchable
+        # native crash which takes the whole process down -- the try/except
+        # below cannot stop it because it is not a Python exception. A NUL is
+        # never meaningful in a regex pattern, so reject it here, before the
+        # pattern reaches xgrammar's native code. (NVBugs 6543860)
+        if "\x00" in so_params.regex:
+            raise ValueError(
+                "structured_outputs.regex must not contain a NUL character ('\\x00')"
+            )
         try:
             compile_regex_with_timeout(
                 xgr.Grammar.from_regex,

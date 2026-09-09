@@ -399,6 +399,22 @@ def flash_attn_varlen_func(
 
         from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
 
+        # `dynamic_causal`, `output_scale`, `block_sparse_tensors` and
+        # `aux_tensor_leading_dims` are newer FA4 cute kwargs that the
+        # flash-attn build pinned in the internal container does not accept.
+        # Only forward them when set, so the common paths (MLA prefill, ViT)
+        # keep working against the older kernel while a newer kernel still
+        # receives them whenever a caller actually populates them.
+        fa4_extra = {}
+        if dynamic_causal is not None:
+            fa4_extra["dynamic_causal"] = dynamic_causal
+        if output_scale is not None:
+            fa4_extra["output_scale"] = output_scale
+        if block_sparse_tensors is not None:
+            fa4_extra["block_sparse_tensors"] = block_sparse_tensors
+        if aux_tensor_leading_dims is not None:
+            fa4_extra["aux_tensor_leading_dims"] = aux_tensor_leading_dims
+
         out, softmax_lse, _, _ = _flash_attn_fwd(
             q,
             k,
@@ -411,7 +427,6 @@ def flash_attn_varlen_func(
             page_table=block_table,
             softmax_scale=softmax_scale,
             causal=causal,
-            dynamic_causal=dynamic_causal,
             softcap=softcap,
             window_size_left=real_window_size[0] if real_window_size[0] >= 0 else None,
             window_size_right=real_window_size[1] if real_window_size[1] >= 0 else None,
@@ -420,10 +435,9 @@ def flash_attn_varlen_func(
             out=out,
             learnable_sink=s_aux,
             mask_mod=mask_mod,
-            block_sparse_tensors=block_sparse_tensors,
             aux_tensors=aux_tensors,
-            aux_tensor_leading_dims=aux_tensor_leading_dims,
-            output_scale=output_scale,
+
+            **fa4_extra,
         )
     else:
         raise ValueError(f"Unsupported FA version: {fa_version}")

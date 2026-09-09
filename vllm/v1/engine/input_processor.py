@@ -477,6 +477,7 @@ class InputProcessor:
 
         if prompt_ids and tokenizer is not None:
             max_input_id = max(prompt_ids, default=0)
+            min_input_id = min(prompt_ids, default=0)
 
             # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
             # self.model_config.get_vocab_size() is the model’s vocab size.
@@ -489,6 +490,15 @@ class InputProcessor:
             # Here we take the max of the two to determine if a token id is
             # truly out-of-vocabulary.
             model_vocab_size = model_config.get_vocab_size()
+            # A negative id is never valid and, unlike an over-large id, is not
+            # caught by the upper-bound check below. Left unchecked it reaches
+            # the GPU embedding gather and trips a CUDA device-side assertion
+            # that takes the engine down for every client (a single request is
+            # then a denial of service). Reject it here, before the ids reach
+            # the device. This path is shared by generate, embeddings and
+            # pooling requests, so the check covers all three.
+            if min_input_id < 0:
+                raise ValueError(f"Token id {min_input_id} is out of vocabulary")
             if max_input_id > max(tokenizer.max_token_id, model_vocab_size - 1):
                 raise VLLMValidationError(
                     f"Token id {max_input_id} is out of vocabulary"

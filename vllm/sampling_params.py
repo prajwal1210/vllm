@@ -196,6 +196,11 @@ def _get_llg_tokenizer(tokenizer: TokenizerLike) -> Any:
     return tokenizer.llg_tokenizer if is_mistral_tokenizer(tokenizer) else None
 
 
+# Upper bound for ``max_tokens``. The engine keeps per-request sequence lengths
+# in int32 numpy arrays, so anything beyond int32 range cannot be represented.
+_MAX_TOKENS_LIMIT = 2**31 - 1
+
+
 class SamplingParams(
     PydanticMsgspecMixin,
     msgspec.Struct,
@@ -582,6 +587,17 @@ class SamplingParams(
         if self.max_tokens is not None and self.max_tokens < 1:
             raise VLLMValidationError(
                 f"max_tokens must be at least 1, got {self.max_tokens}.",
+                parameter="max_tokens",
+                value=self.max_tokens,
+            )
+        # The engine stores per-request sequence lengths in int32 arrays, so a
+        # value that cannot be represented there must be rejected here rather
+        # than crashing a worker. This is a representability bound only; the
+        # per-request bound against max_model_len belongs at the endpoint.
+        if self.max_tokens is not None and self.max_tokens > _MAX_TOKENS_LIMIT:
+            raise VLLMValidationError(
+                f"max_tokens must be at most {_MAX_TOKENS_LIMIT}, "
+                f"got {self.max_tokens}.",
                 parameter="max_tokens",
                 value=self.max_tokens,
             )
@@ -995,6 +1011,20 @@ class SamplingParams(
             raise VLLMValidationError(
                 "structured_outputs.json_object must be True if set; omit "
                 "structured_outputs to disable structured outputs"
+            )
+        # Reject a regex containing a NUL byte early, in every backend mode. A
+        # NUL drives xgrammar's native RegexConverter to index past an empty
+        # codepoint vector and segfault (an uncatchable crash that takes the
+        # whole process down), and is never meaningful in a regex pattern.
+        # Checked here, before backend selection, so it is a clean 400 rather
+        # than a silent fallback in the default "auto" mode. (NVBugs 6543860)
+        # Raised as VLLMValidationError so the API layer maps it to 400: since
+        # v0.27.0rc2 VLLMValidationError derives from VLLMClientError rather
+        # than ValueError, and the async engine only treats VLLMClientError as
+        # a request-validation error, so a bare ValueError surfaces as a 500.
+        if self.structured_outputs.regex and "\x00" in self.structured_outputs.regex:
+            raise VLLMValidationError(
+                "structured_outputs.regex must not contain a NUL character ('\\x00')"
             )
 
         from vllm.v1.structured_output.backend_guidance import (

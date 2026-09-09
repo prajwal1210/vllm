@@ -438,6 +438,23 @@ class MoERunner(MoERunnerInterface):
             shared_output = tensor_model_parallel_all_reduce(shared_output)
         return shared_output
 
+    @property
+    def _routed_output_transform_is_reduce_commutative(self) -> bool:
+        """Whether the routed output transform commutes with the TP sum.
+
+        The early all-reduce below exists because a transform T may be
+        non-linear, in which case sum_r T(x_r) != T(sum_r x_r) and the partial
+        routed outputs have to be summed in latent space first.
+
+        When T is a plain linear map the two are equal, so the transform can be
+        applied to the local partial and the single late all-reduce of the
+        combined output is sufficient. Models opt in by setting
+        `reduce_commutative` on the transform module; the default is the
+        conservative path, so behaviour is unchanged for every model that does
+        not set it (Kimi K3's transform wraps an RMSNorm and must not set it).
+        """
+        return getattr(self.routed_output_transform, "reduce_commutative", False)
+
     def _maybe_reduce_routed_output_before_transform(
         self,
         fused_output: torch.Tensor,
@@ -448,9 +465,16 @@ class MoERunner(MoERunnerInterface):
         Latent MoE output transforms may contain non-linear ops, e.g. RMSNorm.
         TP partial routed outputs must be summed in latent space before such
         transforms are applied.
+
+        Skipped when the transform declares itself commutative with the TP sum
+        (see _routed_output_transform_is_reduce_commutative). Skipping matters
+        for more than this one collective: setting fused_output_is_reduced here
+        also splits the shared-expert reduction out of the combined late
+        all-reduce, so the layer issues two collectives instead of one.
         """
         if (
             self.routed_output_transform is not None
+            and not self._routed_output_transform_is_reduce_commutative
             and not self.moe_config.is_sequence_parallel
             and (self.moe_config.tp_size > 1 or self.moe_config.ep_size > 1)
             and not fused_output_is_reduced
