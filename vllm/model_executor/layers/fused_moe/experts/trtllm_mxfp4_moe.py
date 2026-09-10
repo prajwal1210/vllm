@@ -14,10 +14,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
-from vllm.model_executor.layers.fused_moe.utils import (
-    fi_moe_largest_bucket,
-    trtllm_moe_pack_topk_ids_weights,
-)
+from vllm.model_executor.layers.fused_moe.utils import trtllm_moe_pack_topk_ids_weights
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
     has_flashinfer_situ_activation,
@@ -266,10 +263,7 @@ class TrtLlmMxfp4ExpertsMonolithic(
             routing_method_type=self.routing_method_type,
             do_finalize=True,
             activation_type=self._flashinfer_activation_type(activation),
-            # MoEInf: tune up to the real batched-token bound (as the fp8/nvfp4 backends do).
-            # max_capture_size is 0 under enforce-eager, which tuned the MoE at ONE token and
-            # applied that decode tactic to every prefill (2-4x slower MoE GEMM).
-            tune_max_num_tokens=max(self.max_capture_size, fi_moe_largest_bucket(self.moe_config)),
+            tune_max_num_tokens=max(self.max_capture_size, 1),
             output=output,
             routing_replay_out=routing_replay_out,
         )
@@ -388,10 +382,7 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
             enable_pdl=True,
             activation_type=self._flashinfer_activation_type(activation),
             output=output,
-            # MoEInf: tune up to the real batched-token bound (as the fp8/nvfp4 backends do).
-            # max_capture_size is 0 under enforce-eager, which tuned the MoE at ONE token and
-            # applied that decode tactic to every prefill (2-4x slower MoE GEMM).
-            tune_max_num_tokens=max(self.max_capture_size, fi_moe_largest_bucket(self.moe_config)),
+            tune_max_num_tokens=max(self.max_capture_size, 1),
         )
 
     def apply(
