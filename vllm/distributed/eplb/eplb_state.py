@@ -1523,6 +1523,16 @@ class EplbState:
         buf, ev = ent
         _prof_sync(ev)  # free on the worker; ~0 inline (2 layers of slack)
         load_np = buf.numpy()  # pinned -> zero-copy view
+        # Pass gate that holds under DP-aware mode too: the per-rank token gate in the hook is
+        # bypassed when the load is all-reduced, so the controller also planned (and MOVED) on
+        # vLLM's 1-token DP dummy forwards: 8 ranks x top-4 = 32 activations, stragglers
+        # quantised to 0.25, half of all decisions in the fresh-text audit. The all-reduced
+        # predicted total is identical on every rank, so this decision is collective-safe.
+        _k = getattr(self.predictor.harness, "top_k", 1) or 1
+        _tot = float(load_np.sum())
+        if self._gate_invert and _tot < self._decode_threshold * _k:
+            self._audit_append([int(self.pass_counter), int(target_layer), 0.0, 0.0, 0, 3, _tot])
+            return None
         old_np = self._current_np[target_layer]
         new_np = old_np.copy()
         _prof_call("moeinf/plan_minmove", _rebalance_layer_inplace,
@@ -1538,7 +1548,7 @@ class EplbState:
         _rl_new = load_np[new_np].reshape(_nr, -1).sum(1)
         _mean = max(float(_rl_old.mean()), 1e-9)
         _changed = int((old_np != new_np).sum())
-        _audit_row = [int(self.pass_counter), int(target_layer), float(_rl_old.max() / _mean), float(_rl_new.max() / _mean), _changed, 0]
+        _audit_row = [int(self.pass_counter), int(target_layer), float(_rl_old.max() / _mean), float(_rl_new.max() / _mean), _changed, 0, _tot]
         if (old_np == new_np).all():
             _audit_row[5] = 1
             self._audit_append(_audit_row)
@@ -1591,7 +1601,8 @@ class EplbState:
         p = (path[:-4] if path.endswith(".npz") else path) + f"_r{r}.npz"
         a = _np.array(rows, dtype=_np.float64)
         _np.savez(p, pass_id=a[:, 0].astype(_np.int64), layer=a[:, 1].astype(_np.int64), pred_strag_old=a[:, 2],
-                  pred_strag_new=a[:, 3], changed=a[:, 4].astype(_np.int64), skip=a[:, 5].astype(_np.int64))
+                  pred_strag_new=a[:, 3], changed=a[:, 4].astype(_np.int64), skip=a[:, 5].astype(_np.int64),
+                  pred_total=a[:, 6] if a.shape[1] > 6 else _np.zeros(len(a)))
 
     def _planner_loop(self) -> None:
         """Planner worker (VLLM_PROACTIVE_PLANNER_THREAD=1): pulls (pass,
