@@ -1449,19 +1449,33 @@ class EngineCoreProc(EngineCore):
         # Hold the step until the whole batch is queued; bounded so a mismatch can never
         # hang the engine.
         need = getattr(self, "_moeinf_synth_need", 0)
-        if need > 1 and len(self.scheduler.waiting) < need:
-            deadline = time.monotonic() + 10.0
-            while len(self.scheduler.waiting) < need and time.monotonic() < deadline:
-                try:
-                    req = self.input_queue.get(timeout=0.02)
-                except queue.Empty:
-                    continue
-                self._handle_client_request(*req)
+        if need > 1:
+            have0 = self.scheduler.get_request_counts()[1]
+            if have0 < need:
+                t0 = time.monotonic()
+                deadline = t0 + 10.0
+                while (
+                    self.scheduler.get_request_counts()[1] < need
+                    and time.monotonic() < deadline
+                ):
+                    try:
+                        req = self.input_queue.get(timeout=0.02)
+                    except queue.Empty:
+                        continue
+                    self._handle_client_request(*req)
+                have1 = self.scheduler.get_request_counts()[1]
+                if envs.VLLM_LOGGING_LEVEL == "DEBUG" or have1 < need:
+                    logger.info(
+                        "[moeinf] synth gate: need=%d waiting %d->%d in %.3fs%s",
+                        need, have0, have1, time.monotonic() - t0,
+                        " TIMEOUT" if have1 < need else "",
+                    )
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
 
         # Step the engine core.
+        self._moeinf_synth_need = 0  # the batch (if any) is in flight; no stale gating
         outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
