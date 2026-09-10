@@ -446,6 +446,12 @@ class EngineCore:
         `request_wave`: indicate which wave of requests this is expected to
         belong to in DP case
         """
+        # MoEInf synthetic batches: a request may carry
+        # sampling_params.extra_args["synth_batch"] = B, the size of the fixed batch it
+        # belongs to. _process_input_queue then holds the step until all B are queued.
+        _sp = getattr(request, "sampling_params", None)
+        _xa = getattr(_sp, "extra_args", None) if _sp is not None else None
+        self._moeinf_synth_need = int(_xa.get("synth_batch", 0)) if _xa else 0
         # Validate the request_id type.
         if not isinstance(request.request_id, str):
             raise TypeError(
@@ -1435,6 +1441,22 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+
+        # MoEInf synthetic batches (see add_request): the core steps as soon as the FIRST
+        # request of a batch lands, so a B-request batch splits into a rank-dependent
+        # 1..B forwards and, under DP lockstep, padded dummy forwards on the other ranks
+        # (measured: +2.4 s on a 4x16k batch, 2 of 8 ranks never ran the full batch).
+        # Hold the step until the whole batch is queued; bounded so a mismatch can never
+        # hang the engine.
+        need = getattr(self, "_moeinf_synth_need", 0)
+        if need > 1 and len(self.scheduler.waiting) < need:
+            deadline = time.monotonic() + 10.0
+            while len(self.scheduler.waiting) < need and time.monotonic() < deadline:
+                try:
+                    req = self.input_queue.get(timeout=0.02)
+                except queue.Empty:
+                    continue
+                self._handle_client_request(*req)
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
