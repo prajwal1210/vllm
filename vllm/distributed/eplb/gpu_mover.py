@@ -138,6 +138,46 @@ def apply_kernel(src_ptr, stage_ptr, w_ptr, row4, my_rank, SPR: tl.constexpr, BL
         tl.store(w_ptr + m.to(tl.int64) * row4 + idx, v, mask=mask)
 
 
+@triton.jit
+def pull_all_kernel(src_ptr, view_ptr, stage_ptrs, off4_ptr, row4_ptr, rank_stride4, my_rank,
+                    SPR: tl.constexpr, BLOCK: tl.constexpr):
+    """One launch per layer: program (j, m, c) = tensor j, local slot m, chunk c. stage_ptrs[j]
+    is the int64 address of staging tensor j; off4/row4 per tensor (int32 units)."""
+    j = tl.program_id(0); m = tl.program_id(1); c = tl.program_id(2)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    row4 = tl.load(row4_ptr + j)
+    idx = c * BLOCK + tl.arange(0, BLOCK)
+    mask = (idx < row4) & (s >= 0)
+    src_rank = tl.maximum(s, 0) // SPR; src_local = tl.maximum(s, 0) % SPR
+    base = src_rank.to(tl.int64) * rank_stride4 + tl.load(off4_ptr + j) + src_local.to(tl.int64) * row4
+    v = tl.load(view_ptr + base + idx, mask=mask, other=0)
+    sp = tl.load(stage_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
+    tl.store(sp + m.to(tl.int64) * row4 + idx, v, mask=mask)
+
+
+@triton.jit
+def apply_all_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank, SPR: tl.constexpr, BLOCK: tl.constexpr):
+    j = tl.program_id(0); m = tl.program_id(1); c = tl.program_id(2)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    row4 = tl.load(row4_ptr + j)
+    idx = c * BLOCK + tl.arange(0, BLOCK)
+    mask = (idx < row4) & (s >= 0)
+    sp = tl.load(stage_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
+    wp = tl.load(w_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
+    v = tl.load(sp + m.to(tl.int64) * row4 + idx, mask=mask, other=0)
+    tl.store(wp + m.to(tl.int64) * row4 + idx, v, mask=mask)
+
+
+@triton.jit
+def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, P: tl.constexpr):
+    """Fused per-layer map flip (no redundancy): p2l[:] = row; l2p[row[s], 0] = s; count = 1."""
+    slots = tl.arange(0, P)
+    row = tl.load(row_ptr + slots)
+    tl.store(p2l_ptr + slots, row)
+    tl.store(l2p_ptr + row.to(tl.int64) * L2P_STRIDE, slots)
+    tl.store(cnt_ptr + slots, tl.full([P], 1, tl.int32))
+
+
 class GpuMover:
     BLOCK = 4096
 
@@ -213,6 +253,13 @@ class GpuMover:
         self.issued = [False] * self.L
         self.flag = torch.zeros(1, device=device)
         self.dist = dist
+        self.fused = os.environ.get("VLLM_PROACTIVE_GPU_FUSED", "1") == "1"
+        nt = len(self.bases[0])
+        self.row4_t = torch.tensor([r // 4 for r in self.row_bytes], dtype=torch.int32, device=device)
+        self.off4_t = [torch.tensor([(Li * self.layer_bytes + self.off_j[j]) // 4 for j in range(nt)], dtype=torch.int64, device=device) for Li in range(self.L)]
+        self.stage_ptrs = [torch.tensor([st[j].data_ptr() for j in range(nt)], dtype=torch.int64, device=device) for st in self.stage]
+        self.w_ptrs = [torch.tensor([b.data.data_ptr() for b in self.bases[Li]], dtype=torch.int64, device=device) for Li in range(self.L)]
+        self.max_chunks = max(triton.cdiv(r // 4, self.BLOCK) for r in self.row_bytes)
         # per-forward GPU-side stats (no syncs until report()): changed slots, predicted
         # straggler before/after the plan, layers planned
         self.stats = os.environ.get("VLLM_PROACTIVE_GPU_STATS", "1") == "1"
@@ -248,12 +295,17 @@ class GpuMover:
         st = self.stage[t % self.nbuf]
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
-            for j, sbuf in enumerate(st):
-                row4 = self.row_bytes[j] // 4
-                off4 = (t * self.layer_bytes + self.off_j[j]) // 4
-                grid = (self.spr, triton.cdiv(row4, self.BLOCK))
-                pull_kernel[grid](src, self.view32, sbuf.reshape(-1).view(torch.int32), self.rank_stride4, off4, row4,
-                                  self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+            if self.fused:
+                pull_all_kernel[(len(st), self.spr, self.max_chunks)](
+                    src, self.view32, self.stage_ptrs[t % self.nbuf], self.off4_t[t], self.row4_t,
+                    self.rank_stride4, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+            else:
+                for j, sbuf in enumerate(st):
+                    row4 = self.row_bytes[j] // 4
+                    off4 = (t * self.layer_bytes + self.off_j[j]) // 4
+                    grid = (self.spr, triton.cdiv(row4, self.BLOCK))
+                    pull_kernel[grid](src, self.view32, sbuf.reshape(-1).view(torch.int32), self.rank_stride4, off4, row4,
+                                      self.rank, SPR=self.spr, BLOCK=self.BLOCK)
             self.dist.all_reduce(self.flag, group=self.group)      # all pulls done everywhere
             self.done[t].record(self.stream)
         self.issued[t] = True
@@ -265,12 +317,20 @@ class GpuMover:
             return
         torch.cuda.current_stream().wait_event(self.done[t])
         st = self.stage[t % self.nbuf]; src = self.src[t]
-        for j, b in enumerate(self.bases[t]):
-            row4 = self.row_bytes[j] // 4
-            grid = (self.spr, triton.cdiv(row4, self.BLOCK))
-            apply_kernel[grid](src, st[j].reshape(-1).view(torch.int32), b.data.reshape(-1).view(torch.int32), row4, self.rank,
-                               SPR=self.spr, BLOCK=self.BLOCK)
-        update_maps(t, self.new_map[t])
+        if self.fused:
+            apply_all_kernel[(len(st), self.spr, self.max_chunks)](
+                src, self.stage_ptrs[t % self.nbuf], self.w_ptrs[t], self.row4_t, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+            ms = self.model_state
+            l2p = ms.logical_to_physical_map[t]
+            map_update_kernel[(1,)](self.new_map[t], ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
+                                    l2p.stride(0), P=self.P)
+        else:
+            for j, b in enumerate(self.bases[t]):
+                row4 = self.row_bytes[j] // 4
+                grid = (self.spr, triton.cdiv(row4, self.BLOCK))
+                apply_kernel[grid](src, st[j].reshape(-1).view(torch.int32), b.data.reshape(-1).view(torch.int32), row4, self.rank,
+                                   SPR=self.spr, BLOCK=self.BLOCK)
+            update_maps(t, self.new_map[t])
         self.issued[t] = False
 
     def report(self, pass_id: int) -> None:
