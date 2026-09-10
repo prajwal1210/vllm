@@ -1433,6 +1433,7 @@ class EplbState:
         model_state = next(iter(self.model_states.values()))
         upd = lambda t, row: self._update_layer_maps_gpu(model_state, t, row)
         if layer_idx == 0:
+            g.report(self.pass_counter)
             g.flush(upd)
         with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):
             g.apply(layer_idx, upd)

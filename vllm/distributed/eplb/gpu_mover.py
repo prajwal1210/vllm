@@ -213,6 +213,12 @@ class GpuMover:
         self.issued = [False] * self.L
         self.flag = torch.zeros(1, device=device)
         self.dist = dist
+        # per-forward GPU-side stats (no syncs until report()): changed slots, predicted
+        # straggler before/after the plan, layers planned
+        self.stats = os.environ.get("VLLM_PROACTIVE_GPU_STATS", "1") == "1"
+        self.st_changed = torch.zeros((), dtype=torch.int64, device=device)
+        self.st_old = torch.zeros((), device=device); self.st_new = torch.zeros((), device=device)
+        self.st_n = 0; self._first_check = True
         logger.info("GPU mover: %d layers x %d tensors re-homed into %.1f GB fabric memory per rank "
                     "(row bytes %s), policy=%s swaps=%d gate=%.0f activations, staging x%d",
                     self.L, len(nb), total / 2**30, self.row_bytes, policy, self.swaps, self.thr, self.nbuf)
@@ -227,6 +233,18 @@ class GpuMover:
             lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, R=self.world, P=self.P, SPR=self.spr)
         else:
             swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+        if self.stats:
+            self.st_changed += (src >= 0).sum()
+            rl_old = load_gpu[cur.long()].view(self.world, self.spr).sum(1)
+            rl_new = load_gpu[out.long()].view(self.world, self.spr).sum(1)
+            self.st_old += rl_old.max() / rl_old.mean().clamp_min(1e-9)
+            self.st_new += rl_new.max() / rl_new.mean().clamp_min(1e-9)
+            self.st_n += 1
+            if self._first_check:
+                self._first_check = False
+                logger.info("GPU planner first call: layer %d, predicted total %.0f (gate %.0f), slots changed %d, "
+                            "pred straggler %.2f -> %.2f", t, float(load_gpu.sum()), self.thr, int((src >= 0).sum()),
+                            float(rl_old.max() / rl_old.mean()), float(rl_new.max() / rl_new.mean()))
         st = self.stage[t % self.nbuf]
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
@@ -254,6 +272,15 @@ class GpuMover:
                                SPR=self.spr, BLOCK=self.BLOCK)
         update_maps(t, self.new_map[t])
         self.issued[t] = False
+
+    def report(self, pass_id: int) -> None:
+        """One sync per forward (pass boundary): log the GPU-side stats and reset."""
+        if not self.stats or self.st_n == 0:
+            return
+        n = self.st_n
+        logger.info("GPU PROACTIVE fwd %d: layers planned %d, slots changed %d, predicted straggler %.2f -> %.2f",
+                    pass_id, n, int(self.st_changed), float(self.st_old) / n, float(self.st_new) / n)
+        self.st_changed.zero_(); self.st_old.zero_(); self.st_new.zero_(); self.st_n = 0
 
     def flush(self, update_maps) -> None:
         for t in range(self.L):
