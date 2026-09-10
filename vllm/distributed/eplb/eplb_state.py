@@ -991,7 +991,7 @@ class EplbState:
             # next forward's hooks may safely move weights. whole_pass rearranges
             # all layers between passes.
             if (
-                self.proactive_mode in ("per_layer_sync", "per_layer_overlap")
+                self.proactive_mode in ("per_layer_sync", "per_layer_overlap", "gpu")
                 and not is_dummy
             ):
                 self.proactive_active = True
