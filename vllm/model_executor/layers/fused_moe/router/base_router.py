@@ -23,6 +23,48 @@ _EP_R: int | None = None
 _FB_NPR: "list | None" = None
 _FB_NR_CACHE: dict = {}
 
+# MoEInf controlled imbalance (measurement only): VLLM_FORCE_STRAGGLER=S overwrites the
+# routing so that ONE hot rank receives a fraction S/R of all activations and the other
+# R-1 ranks share the rest evenly -> per-rank token straggler = max/mean = S exactly
+# (S=1.0 is perfect balance, i.e. VLLM_FORCE_BALANCE). Within a rank the activations
+# round-robin over its local experts. Output is garbage; timing is the point. Can be
+# changed at runtime in the workers via set_force_straggler (collective_rpc).
+_FORCE_STRAGGLER: float | None = (
+    float(_os.environ["VLLM_FORCE_STRAGGLER"]) if _os.environ.get("VLLM_FORCE_STRAGGLER") else None
+)
+_FS_PATTERN_CACHE: dict = {}
+_FS_PERIOD = 4096
+
+
+def set_force_straggler(*args) -> None:
+    """Set (or clear with None) the forced per-rank straggler in THIS process.
+
+    Callable directly (``set_force_straggler(2.0)``) or through
+    ``LLM.collective_rpc(set_force_straggler, args=(2.0,))``, where vLLM prepends
+    the worker object; the last positional argument is the value either way."""
+    global _FORCE_STRAGGLER
+    s = args[-1] if args else None
+    _FORCE_STRAGGLER = float(s) if s is not None else None
+
+
+def _fs_rank_pattern(R: int, S: float, device) -> torch.Tensor:
+    """Position -> rank pattern with period _FS_PERIOD: the first round(S/R * P)
+    positions go to rank 0 (hot), the rest cycle over ranks 1..R-1."""
+    key = (R, round(S, 4), device)
+    pat = _FS_PATTERN_CACHE.get(key)
+    if pat is None:
+        P = _FS_PERIOD
+        f = min(max(S / R, 1.0 / R), 1.0)
+        n_hot = int(round(f * P))
+        pat_np = [0] * n_hot
+        if R > 1:
+            pat_np += [1 + (i % (R - 1)) for i in range(P - n_hot)]
+        else:
+            pat_np += [0] * (P - n_hot)
+        pat = torch.tensor(pat_np, device=device, dtype=torch.long)
+        _FS_PATTERN_CACHE[key] = pat
+    return pat
+
 
 def _force_balance() -> bool:
     global _FORCE_BALANCE
@@ -363,7 +405,16 @@ class BaseRouter(FusedMoERouter):
         # (VLLM_FORCE_BALANCE_N; 0 => all E/R experts/rank). Output is garbage.
         # Construction: activation i -> rank (i % R); within rank r the j-th of
         # its activations goes round-robin over its first N_r experts.
-        if _force_balance():
+        if _FORCE_STRAGGLER is not None:
+            # Controlled imbalance (see _fs_rank_pattern). Device-side only.
+            n, k = topk_ids.shape
+            R = _ep_world_size()
+            epr = max(1, self.global_num_experts // R)
+            flat = torch.arange(n * k, device=topk_ids.device)
+            rank = _fs_rank_pattern(R, _FORCE_STRAGGLER, topk_ids.device)[flat % _FS_PERIOD]
+            within = flat % epr
+            topk_ids = (rank * epr + within).reshape(n, k).to(topk_ids.dtype)
+        elif _force_balance():
             # Device-side only: NO per-layer host->device copies. (A per-layer
             # torch.tensor(list, device=cuda) here is a synchronous copy that drains
             # the GPU queue every MoE layer and made the "perfect balance" arm 2x
