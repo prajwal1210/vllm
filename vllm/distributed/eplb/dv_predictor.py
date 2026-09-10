@@ -659,6 +659,8 @@ class DefaultVectorHarness:
             from vllm.distributed.parallel_state import get_ep_group
 
             dist.all_reduce(load, group=get_ep_group().device_group)
+        if os.environ.get("VLLM_PROACTIVE_MODE") == "gpu":
+            return  # GPU planner consumes pred_load_by_layer[target] (now global) directly
         ent = self.pred_host.get(target)
         if ent is None:
             buf = torch.empty(

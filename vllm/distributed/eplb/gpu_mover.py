@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MoEInf GPU-side planner + peer-pull mover (VLLM_PROACTIVE_MODE=gpu).
+
+No CPU in the loop: per layer the launch thread enqueues the same fixed kernels.
+  predictor (GPU, existing)  -> global predicted load (all-reduce, existing)
+  planner kernel (Triton)     -> new placement + per-slot source table, on GPU
+  pull kernels (side stream)  -> read incoming experts straight out of the owning peer's
+                                 weights (fabric-mapped memory, NVLink) into staging
+  barrier (NCCL all-reduce on the side stream) -> every rank's pulls are done before anyone
+                                 overwrites a source slot
+  apply kernels + map flip (compute stream, next layer's hook) -> staging -> weights
+Every rank's expert parameters are re-homed at setup into ONE symmetric fabric allocation
+(FlashInfer MnnvlMemory, the same path vLLM's all-to-all uses), so a peer's expert address is
+base + rank * rank_stride + tensor offset + slot * row_bytes: one pointer, integer offsets.
+"""
+from __future__ import annotations
+
+import os
+import torch
+import triton
+import triton.language as tl
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+def _align(x: int, a: int) -> int:
+    return (x + a - 1) // a * a
+
+
+# ------------------------------------------------------------------ planner kernels ------
+@triton.jit
+def _src_table(orig, cur, slots, P: tl.constexpr):
+    """src[s] = old slot holding the expert now at slot s, or -1 if unchanged."""
+    eq = orig[None, :] == cur[:, None]                         # [P, P]
+    src = tl.sum(tl.where(eq, slots[None, :], 0), axis=1)
+    return tl.where(cur == orig, -1, src)
+
+
+@triton.jit
+def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constexpr,
+                     R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
+    """MinMove rule on GPU: up to K hottest-slot-on-busiest-rank <-> coldest-slot-on-emptiest-
+    rank swaps on the predicted load; no-op when the predicted total is below thr (dummy pass)."""
+    slots = tl.arange(0, P)
+    ranks = tl.arange(0, R)
+    orig = tl.load(cur_ptr + slots)
+    cur = orig
+    total = tl.sum(tl.load(load_ptr + slots), axis=0)
+    active = total >= thr
+    for it in range(K):
+        per = tl.load(load_ptr + cur)
+        rl = tl.sum(tl.reshape(per, [R, SPR]), axis=1)
+        mx = tl.max(rl, axis=0); mn = tl.min(rl, axis=0)
+        hi = tl.min(tl.where(rl == mx, ranks, R), axis=0)
+        lo = tl.min(tl.where(rl == mn, ranks, R), axis=0)
+        srank = slots // SPR
+        ph = tl.where(srank == hi, per, -1.0); pl = tl.where(srank == lo, per, float("inf"))
+        vh = tl.max(ph, axis=0); vl = tl.min(pl, axis=0)
+        sh = tl.min(tl.where(ph == vh, slots, P), axis=0)
+        sl = tl.min(tl.where(pl == vl, slots, P), axis=0)
+        ok = active & (hi != lo) & (vh > vl) & (mn + vh - vl < mx)
+        eh = tl.sum(tl.where(slots == sh, cur, 0), axis=0)
+        el = tl.sum(tl.where(slots == sl, cur, 0), axis=0)
+        cur = tl.where(ok & (slots == sh), el, tl.where(ok & (slots == sl), eh, cur))
+    tl.store(out_ptr + slots, cur)
+    tl.store(src_ptr + slots, _src_table(orig, cur, slots, P))
+
+
+@triton.jit
+def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr,
+                    R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
+    """Full capacity-balanced LPT re-placement on the predicted load; stay-put experts keep
+    their slot, incoming ones fill freed slots. No-op below thr."""
+    slots = tl.arange(0, P)
+    ranks = tl.arange(0, R)
+    orig = tl.load(cur_ptr + slots)
+    sl = tl.load(load_ptr + orig)
+    total = tl.sum(sl, axis=0)
+    target = tl.full([P], -1, tl.int32)
+    rank_load = tl.zeros([R], tl.float32); rank_cnt = tl.zeros([R], tl.int32)
+    remaining = sl
+    for i in range(P):
+        mx = tl.max(remaining, axis=0)
+        s_sel = tl.min(tl.where(remaining == mx, slots, P), axis=0)
+        cand = tl.where(rank_cnt < SPR, rank_load, float("inf"))
+        mn = tl.min(cand, axis=0)
+        r_sel = tl.min(tl.where(cand == mn, ranks, R), axis=0)
+        target = tl.where(slots == s_sel, r_sel, target)
+        rank_load = tl.where(ranks == r_sel, rank_load + mx, rank_load)
+        rank_cnt = tl.where(ranks == r_sel, rank_cnt + 1, rank_cnt)
+        remaining = tl.where(slots == s_sel, -1.0, remaining)
+    old_rank = slots // SPR
+    stay = target == old_rank
+    new = tl.where(stay, orig, -1)
+    for r in range(R):
+        free_mask = (old_rank == r) & (~stay)
+        in_mask = (target == r) & (~stay)
+        free_rank = tl.cumsum(free_mask.to(tl.int32), axis=0) - 1
+        in_rank = tl.cumsum(in_mask.to(tl.int32), axis=0) - 1
+        for j in range(SPR):
+            dst_slot = tl.min(tl.where(free_mask & (free_rank == j), slots, P), axis=0)
+            src_slot = tl.min(tl.where(in_mask & (in_rank == j), slots, P), axis=0)
+            ok = (dst_slot < P) & (src_slot < P)
+            src_log = tl.sum(tl.where(slots == src_slot, orig, 0), axis=0)
+            new = tl.where(ok & (slots == dst_slot), src_log, new)
+    cur = tl.where(total >= thr, new, orig)
+    tl.store(out_ptr + slots, cur)
+    tl.store(src_ptr + slots, _src_table(orig, cur, slots, P))
+
+
+# ------------------------------------------------------------------ copy kernels ---------
+@triton.jit
+def pull_kernel(src_ptr, view_ptr, stage_ptr, rank_stride4, off4, row4, my_rank,
+                SPR: tl.constexpr, BLOCK: tl.constexpr):
+    """Program (m, c): local slot m, chunk c. If src[my_rank*SPR+m] >= 0, copy that expert's
+    row (int32 units) from the owning peer's segment of the symmetric view into staging[m]."""
+    m = tl.program_id(0); c = tl.program_id(1)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    if s >= 0:
+        src_rank = s // SPR; src_local = s % SPR
+        base = src_rank.to(tl.int64) * rank_stride4 + off4 + src_local.to(tl.int64) * row4
+        idx = c * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < row4
+        v = tl.load(view_ptr + base + idx, mask=mask)
+        tl.store(stage_ptr + m.to(tl.int64) * row4 + idx, v, mask=mask)
+
+
+@triton.jit
+def apply_kernel(src_ptr, stage_ptr, w_ptr, row4, my_rank, SPR: tl.constexpr, BLOCK: tl.constexpr):
+    m = tl.program_id(0); c = tl.program_id(1)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    if s >= 0:
+        idx = c * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < row4
+        v = tl.load(stage_ptr + m.to(tl.int64) * row4 + idx, mask=mask)
+        tl.store(w_ptr + m.to(tl.int64) * row4 + idx, v, mask=mask)
+
+
+class GpuMover:
+    BLOCK = 4096
+
+    def __init__(self, model, model_state, move_stream, move_group, nbuf: int, device,
+                 policy: str, swaps: int, thr_activations: float):
+        import torch.distributed as dist
+        from flashinfer.comm.mapping import Mapping
+        from flashinfer.comm.mnnvl import MnnvlConfig, MnnvlMemory
+        from vllm.distributed.device_communicators.mnnvl_compat import CustomCommunicator
+        from vllm.distributed.parallel_state import get_ep_group
+
+        self.model, self.model_state = model, model_state
+        self.stream, self.group, self.device = move_stream, move_group, device
+        self.policy, self.swaps, self.thr = policy, int(swaps), float(thr_activations)
+        ep = get_ep_group()
+        self.world, self.rank = ep.world_size, ep.rank_in_group
+        self.L = model.num_moe_layers
+        self.P = int(model.num_physical_experts)
+        self.spr = int(model.num_local_physical_experts)
+        assert self.P == self.spr * self.world, (self.P, self.spr, self.world)
+        # ---- layout of the unique base parameters per layer (all layers identical shapes)
+        self.bases = []
+        for Li in range(self.L):
+            seen, bs = set(), []
+            for w in model.expert_weights[Li]:
+                b = w if w._base is None else w._base
+                if id(b) not in seen:
+                    seen.add(id(b)); bs.append(b)
+            for b in bs:
+                assert b.is_contiguous() and b.shape[0] == self.spr, (b.shape, b.stride())
+            self.bases.append(bs)
+        nb = [b.numel() * b.element_size() for b in self.bases[0]]
+        for Li in range(1, self.L):
+            assert [b.numel() * b.element_size() for b in self.bases[Li]] == nb, "layer shapes differ"
+        self.row_bytes = [n // self.spr for n in nb]
+        assert all(r % 16 == 0 for r in self.row_bytes), self.row_bytes
+        per_layer = 0; self.off_j = []
+        for n in nb:
+            per_layer = _align(per_layer, 4096); self.off_j.append(per_layer); per_layer += n
+        self.layer_bytes = _align(per_layer, 4096)
+        total = _align(self.layer_bytes * self.L, 2 << 20)
+        # ---- one symmetric fabric allocation per rank, same construction as the a2a
+        gpn = int(os.environ.get("SLURM_NTASKS_PER_NODE", "4") or 4)
+        mapping = Mapping(self.world, self.rank, gpn, tp_size=self.world)
+        if getattr(MnnvlMemory, "comm", None) is None:
+            MnnvlMemory.set_comm_from_config(mapping, MnnvlConfig(comm_backend=CustomCommunicator(ep.cpu_group)))
+        MnnvlMemory.initialize()
+        self.mem = MnnvlMemory(mapping, total)
+        self.view8 = self.mem.as_torch_strided_tensor(torch.uint8)       # [world, total]
+        assert self.view8.stride(0) % 4 == 0
+        self.view32 = self.view8.view(torch.int32)                        # [world, total // 4]
+        self.rank_stride4 = self.view8.stride(0) // 4
+        # ---- copy weights in and rebind the parameters; rebuild the model's expert views
+        verify = os.environ.get("VLLM_PROACTIVE_GPU_VERIFY", "1") == "1"
+        for Li in range(self.L):
+            for j, b in enumerate(self.bases[Li]):
+                off = Li * self.layer_bytes + self.off_j[j]
+                seg = self.view8[self.rank, off:off + nb[j]]
+                new = seg.view(b.dtype).view(b.shape)
+                new.copy_(b.data)
+                if verify and Li == 0:
+                    assert torch.equal(new, b.data), f"re-home mismatch layer {Li} tensor {j}"
+                b.data = new
+            model.expert_weights[Li] = list(model.moe_layers[Li].get_expert_weights())
+        torch.cuda.synchronize()
+        # ---- staging (nbuf sets), tables, events, barrier flag
+        self.nbuf = max(2, int(nbuf))
+        self.stage = [[torch.empty_like(b) for b in self.bases[0]] for _ in range(self.nbuf)]
+        self.new_map = torch.empty(self.L, self.P, dtype=torch.int32, device=device)
+        self.src = torch.full((self.L, self.P), -1, dtype=torch.int32, device=device)
+        self.done = [torch.cuda.Event() for _ in range(self.L)]
+        self.issued = [False] * self.L
+        self.flag = torch.zeros(1, device=device)
+        self.dist = dist
+        logger.info("GPU mover: %d layers x %d tensors re-homed into %.1f GB fabric memory per rank "
+                    "(row bytes %s), policy=%s swaps=%d gate=%.0f activations, staging x%d",
+                    self.L, len(nb), total / 2**30, self.row_bytes, policy, self.swaps, self.thr, self.nbuf)
+
+    # ---------------------------------------------------------------- per-layer API ------
+    def issue(self, t: int, load_gpu: torch.Tensor) -> None:
+        """Plan layer t on the GPU from the (global) predicted load and pull its incoming
+        experts on the side stream; nothing here touches the host."""
+        cur = self.model_state.physical_to_logical_map[t]
+        out, src = self.new_map[t], self.src[t]
+        if self.policy == "lpt":
+            lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, R=self.world, P=self.P, SPR=self.spr)
+        else:
+            swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+        st = self.stage[t % self.nbuf]
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            for j, sbuf in enumerate(st):
+                row4 = self.row_bytes[j] // 4
+                off4 = (t * self.layer_bytes + self.off_j[j]) // 4
+                grid = (self.spr, triton.cdiv(row4, self.BLOCK))
+                pull_kernel[grid](src, self.view32, sbuf.reshape(-1).view(torch.int32), self.rank_stride4, off4, row4,
+                                  self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+            self.dist.all_reduce(self.flag, group=self.group)      # all pulls done everywhere
+            self.done[t].record(self.stream)
+        self.issued[t] = True
+
+    def apply(self, t: int, update_maps) -> None:
+        """At layer t's hook: wait for the pulls, write staging into the weights where the
+        source table says so, and flip layer t's map to the planned one."""
+        if not self.issued[t]:
+            return
+        torch.cuda.current_stream().wait_event(self.done[t])
+        st = self.stage[t % self.nbuf]; src = self.src[t]
+        for j, b in enumerate(self.bases[t]):
+            row4 = self.row_bytes[j] // 4
+            grid = (self.spr, triton.cdiv(row4, self.BLOCK))
+            apply_kernel[grid](src, st[j].reshape(-1).view(torch.int32), b.data.reshape(-1).view(torch.int32), row4, self.rank,
+                               SPR=self.spr, BLOCK=self.BLOCK)
+        update_maps(t, self.new_map[t])
+        self.issued[t] = False
+
+    def flush(self, update_maps) -> None:
+        for t in range(self.L):
+            if self.issued[t]:
+                self.apply(t, update_maps)

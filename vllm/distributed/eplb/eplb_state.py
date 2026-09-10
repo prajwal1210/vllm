@@ -744,7 +744,7 @@ class EplbState:
                     self.proactive_k,
                     self.proactive_interval,
                 )
-            if self.proactive_mode in ("per_layer_sync", "per_layer_overlap"):
+            if self.proactive_mode in ("per_layer_sync", "per_layer_overlap", "gpu"):
                 self._register_proactive_layer_hooks(model)
             # NOTE: overlap buffers need model.expert_weights, which is only
             # populated by model.set_eplb_state() below -> set up overlap after it.
@@ -798,8 +798,19 @@ class EplbState:
             self._warmup_move_group(get_eplb_group().device_group, None)
         # Overlap setup needs model.expert_weights (populated by set_eplb_state
         # above). Done once, on the first model.
-        if self.proactive_mode == "per_layer_overlap" and self._move_group is None:
+        if self.proactive_mode in ("per_layer_overlap", "gpu") and self._move_group is None:
             self._setup_proactive_overlap(model)
+            if self.proactive_mode == "gpu":
+                from vllm.distributed.eplb.gpu_mover import GpuMover
+                _h = getattr(self.predictor, "harness", None)
+                _k = getattr(_h, "top_k", 1) or 1
+                self._gpu = GpuMover(
+                    model, model_state, self._move_stream, self._move_group,
+                    int(os.environ.get("VLLM_PROACTIVE_NBUF", "2")), self.device,
+                    os.environ.get("VLLM_PROACTIVE_GPU_POLICY", "swap"),
+                    int(os.environ.get("VLLM_PROACTIVE_GPU_SWAPS", "8")),
+                    float(self._decode_threshold * _k) if self._gate_invert else 0.0,
+                )
 
     def prepare_forward(
         self,
@@ -1410,8 +1421,27 @@ class EplbState:
             target = layer_idx + self.proactive_k
             if target < num_layers:
                 self._issue_move(layer_idx, target)
+        elif self.proactive_mode == "gpu":
+            self._gpu_hook(layer_idx)
         else:  # per_layer_sync
             self._place_layer_sync(layer_idx)
+
+    def _gpu_hook(self, layer_idx: int) -> None:
+        """GPU-side planner + peer-pull mover: apply layer_idx's pending move, then plan and
+        pull layer_idx+1 from the predictor's global GPU load. No host sync anywhere."""
+        g = self._gpu
+        model_state = next(iter(self.model_states.values()))
+        upd = lambda t, row: self._update_layer_maps_gpu(model_state, t, row)
+        if layer_idx == 0:
+            g.flush(upd)
+        with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):
+            g.apply(layer_idx, upd)
+        t = layer_idx + 1
+        if t < model_state.model.num_moe_layers:
+            load = self.predictor.harness.pred_load_by_layer.get(t)
+            if load is not None and load.is_cuda:
+                with torch.profiler.record_function(f"moeinf/gpu_issue L{t}"):
+                    g.issue(t, load)
 
     def _compute_placement(self, model_state, source_layer: int, target_layer: int,
                            return_pred: bool = False):
