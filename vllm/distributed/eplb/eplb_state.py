@@ -1531,7 +1531,7 @@ class EplbState:
         _k = getattr(self.predictor.harness, "top_k", 1) or 1
         _tot = float(load_np.sum())
         if self._gate_invert and _tot < self._decode_threshold * _k:
-            self._audit_append([int(self.pass_counter), int(target_layer), 0.0, 0.0, 0, 3, _tot])
+            self._audit_append([int(self.pass_counter), int(target_layer), 0.0, 0.0, 0, 3, _tot], pred=load_np)
             return None
         old_np = self._current_np[target_layer]
         new_np = old_np.copy()
@@ -1551,7 +1551,7 @@ class EplbState:
         _audit_row = [int(self.pass_counter), int(target_layer), float(_rl_old.max() / _mean), float(_rl_new.max() / _mean), _changed, 0, _tot]
         if (old_np == new_np).all():
             _audit_row[5] = 1
-            self._audit_append(_audit_row)
+            self._audit_append(_audit_row, pred=load_np, old=old_np, new=new_np)
             return None
         # Movement budgeting (VLLM_PROACTIVE_MIN_GAIN=f): skip the move if the
         # predicted max-rank-load improvement is below f * mean rank load --
@@ -1564,9 +1564,9 @@ class EplbState:
             if (old_max - new_max) < self._min_gain * load_np.sum() / nr:
                 self._fwd_skipped = getattr(self, "_fwd_skipped", 0) + 1
                 _audit_row[5] = 2
-                self._audit_append(_audit_row)
+                self._audit_append(_audit_row, pred=load_np, old=old_np, new=new_np)
                 return None
-        self._audit_append(_audit_row)
+        self._audit_append(_audit_row, pred=load_np, old=old_np, new=new_np)
         model_state = next(iter(self.model_states.values()))
         num_local = model_state.model.num_local_physical_experts
         plan = _prof_call("moeinf/plan_move", plan_move, num_local, old_np, new_np, self._move_group.rank())
@@ -1576,15 +1576,21 @@ class EplbState:
             self._t_cpu_ms.append(dt)
         return new_np, plan, int((old_np != new_np).sum())
 
-    def _audit_append(self, row) -> None:
+    def _audit_append(self, row, pred=None, old=None, new=None) -> None:
         path = os.environ.get("VLLM_PROACTIVE_AUDIT")
         if not path:
             return
         if not hasattr(self, "_audit_rows"):
             self._audit_rows = []
+            self._audit_vec = {"pred_load": [], "old_map": [], "new_map": []}
             import atexit
             atexit.register(self._audit_dump)
         self._audit_rows.append(row)
+        import numpy as _np
+        E = pred.shape[0] if pred is not None else (len(self._audit_vec["pred_load"][0]) if self._audit_vec["pred_load"] else 0)
+        self._audit_vec["pred_load"].append(_np.asarray(pred, dtype=_np.float32).copy() if pred is not None else _np.zeros(E, _np.float32))
+        self._audit_vec["old_map"].append(_np.asarray(old, dtype=_np.int16).copy() if old is not None else _np.full(E, -1, _np.int16))
+        self._audit_vec["new_map"].append(_np.asarray(new, dtype=_np.int16).copy() if new is not None else _np.full(E, -1, _np.int16))
         if len(self._audit_rows) % 256 == 0:
             self._audit_dump()
 
@@ -1600,9 +1606,15 @@ class EplbState:
         r = self._move_group.rank()
         p = (path[:-4] if path.endswith(".npz") else path) + f"_r{r}.npz"
         a = _np.array(rows, dtype=_np.float64)
+        vec = getattr(self, "_audit_vec", {})
+        def _stack(k):
+            v = vec.get(k, [])
+            n = max((len(x) for x in v), default=0)
+            return _np.stack([x if len(x) == n else _np.resize(x, n) for x in v]) if v and n else _np.zeros((0, 0))
         _np.savez(p, pass_id=a[:, 0].astype(_np.int64), layer=a[:, 1].astype(_np.int64), pred_strag_old=a[:, 2],
                   pred_strag_new=a[:, 3], changed=a[:, 4].astype(_np.int64), skip=a[:, 5].astype(_np.int64),
-                  pred_total=a[:, 6] if a.shape[1] > 6 else _np.zeros(len(a)))
+                  pred_total=a[:, 6] if a.shape[1] > 6 else _np.zeros(len(a)),
+                  pred_load=_stack("pred_load"), old_map=_stack("old_map"), new_map=_stack("new_map"))
 
     def _planner_loop(self) -> None:
         """Planner worker (VLLM_PROACTIVE_PLANNER_THREAD=1): pulls (pass,
