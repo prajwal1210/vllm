@@ -286,6 +286,16 @@ def _fw_dump():
     _np.savez(_p, num_tokens=_a[:, 0].astype(_np.int64), forward_ms=_a[:, 1])
 
 
+def moeinf_pop_forward_times(*args) -> list:
+    """Return and clear the VLLM_LOG_FORWARD rows [(num_tokens, ms), ...] recorded in
+    THIS worker since the last call. RPC entry point (collective_rpc prepends the
+    worker object; ignored). Lets a driver attribute forward-only time per config
+    without the token-count alignment guesswork on the exit-time npz."""
+    global _fw_acc
+    rows, _fw_acc = list(_fw_acc), []
+    return rows
+
+
 AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 # list when ubatching is enabled
 PerLayerAttnMetadata: TypeAlias = list[AttnMetadataDict] | AttnMetadataDict
