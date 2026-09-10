@@ -1529,7 +1529,19 @@ class EplbState:
             new_np, load_np, self._move_group.size(),
             MinMoveEplbPolicy.tol, 2 * new_np.shape[0],
         )
+        # Audit (VLLM_PROACTIVE_AUDIT=<npz>): predicted per-rank straggler under the old and
+        # the new placement, slots changed, skip reason -- joined offline with the realized
+        # per-rank loads (VLLM_LOG_EXPERT_LOAD) to separate prediction error from planner
+        # timidity. Pure numpy on data already on the host.
+        _nr = self._move_group.size()
+        _rl_old = load_np[old_np].reshape(_nr, -1).sum(1)
+        _rl_new = load_np[new_np].reshape(_nr, -1).sum(1)
+        _mean = max(float(_rl_old.mean()), 1e-9)
+        _changed = int((old_np != new_np).sum())
+        _audit_row = [int(self.pass_counter), int(target_layer), float(_rl_old.max() / _mean), float(_rl_new.max() / _mean), _changed, 0]
         if (old_np == new_np).all():
+            _audit_row[5] = 1
+            self._audit_append(_audit_row)
             return None
         # Movement budgeting (VLLM_PROACTIVE_MIN_GAIN=f): skip the move if the
         # predicted max-rank-load improvement is below f * mean rank load --
@@ -1541,7 +1553,10 @@ class EplbState:
             new_max = load_np[new_np].reshape(nr, -1).sum(1).max()
             if (old_max - new_max) < self._min_gain * load_np.sum() / nr:
                 self._fwd_skipped = getattr(self, "_fwd_skipped", 0) + 1
+                _audit_row[5] = 2
+                self._audit_append(_audit_row)
                 return None
+        self._audit_append(_audit_row)
         model_state = next(iter(self.model_states.values()))
         num_local = model_state.model.num_local_physical_experts
         plan = _prof_call("moeinf/plan_move", plan_move, num_local, old_np, new_np, self._move_group.rank())
@@ -1550,6 +1565,33 @@ class EplbState:
         if self._timing:
             self._t_cpu_ms.append(dt)
         return new_np, plan, int((old_np != new_np).sum())
+
+    def _audit_append(self, row) -> None:
+        path = os.environ.get("VLLM_PROACTIVE_AUDIT")
+        if not path:
+            return
+        if not hasattr(self, "_audit_rows"):
+            self._audit_rows = []
+            import atexit
+            atexit.register(self._audit_dump)
+        self._audit_rows.append(row)
+        if len(self._audit_rows) % 256 == 0:
+            self._audit_dump()
+
+    def _audit_dump(self) -> None:
+        rows = getattr(self, "_audit_rows", None)
+        path = os.environ.get("VLLM_PROACTIVE_AUDIT")
+        if not rows or not path:
+            return
+        import numpy as _np
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        r = self._move_group.rank()
+        p = (path[:-4] if path.endswith(".npz") else path) + f"_r{r}.npz"
+        a = _np.array(rows, dtype=_np.float64)
+        _np.savez(p, pass_id=a[:, 0].astype(_np.int64), layer=a[:, 1].astype(_np.int64), pred_strag_old=a[:, 2],
+                  pred_strag_new=a[:, 3], changed=a[:, 4].astype(_np.int64), skip=a[:, 5].astype(_np.int64))
 
     def _planner_loop(self) -> None:
         """Planner worker (VLLM_PROACTIVE_PLANNER_THREAD=1): pulls (pass,
