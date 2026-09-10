@@ -1437,12 +1437,19 @@ class EplbState:
             g.flush(upd)
         with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):
             g.apply(layer_idx, upd)
-        t = layer_idx + 1
-        if t < model_state.model.num_moe_layers:
-            load = self.predictor.harness.pred_load_by_layer.get(t)
-            if load is not None and load.is_cuda:
-                with torch.profiler.record_function(f"moeinf/gpu_issue L{t}"):
-                    g.issue(t, load)
+        # Issue LEAD layers ahead (default 2; the DV harness predicts DV_K=3 ahead, so the load
+        # for layer_idx+2 exists): the side-stream pulls + barrier get an extra layer to finish
+        # before layer t's apply waits on them. Correct for any lead: the barrier still precedes
+        # every rank's apply of t, and issue(t) runs after apply(layer_idx) in stream order so
+        # the two staging sets alternate safely.
+        lead = int(os.environ.get("VLLM_PROACTIVE_GPU_LEAD", "2"))
+        n_layers = model_state.model.num_moe_layers
+        for t in ([layer_idx + lead] if layer_idx > 0 else list(range(1, lead + 1))):
+            if t < n_layers and not g.issued[t]:
+                load = self.predictor.harness.pred_load_by_layer.get(t)
+                if load is not None and load.is_cuda:
+                    with torch.profiler.record_function(f"moeinf/gpu_issue L{t}"):
+                        g.issue(t, load)
 
     def _compute_placement(self, model_state, source_layer: int, target_layer: int,
                            return_pred: bool = False):
