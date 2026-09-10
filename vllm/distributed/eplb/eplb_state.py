@@ -85,6 +85,37 @@ def _prof_call(name, fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def _lpt_layer_inplace(phy2log, load, num_ranks: int) -> None:
+    """Full re-placement on the (predicted) load, mutating ``phy2log`` [num_replicas]
+    (slot -> logical). Capacity-balanced LPT: experts in descending load go to the least
+    loaded rank with a free slot. Realised with minimal movement: an expert whose target rank
+    is the rank it already sits on keeps its slot; the others fill the freed slots. This is
+    the MoonEP-style 'plan the whole layer every forward' policy (VLLM_PROACTIVE_POLICY=lpt);
+    MinMove (default) does a few hottest<->coldest swaps instead."""
+    import numpy as _np
+    n = phy2log.shape[0]; spr = n // num_ranks
+    load = _np.asarray(load, dtype=_np.float64)
+    order = _np.argsort(-load[phy2log])           # slots by load, hottest first
+    rank_load = _np.zeros(num_ranks); count = _np.zeros(num_ranks, dtype=_np.int64)
+    target = _np.empty(n, dtype=_np.int64)         # slot index (old) -> target rank
+    for s_ in order:
+        cand = _np.where(count < spr)[0]
+        r = cand[_np.argmin(rank_load[cand])]
+        target[s_] = r; rank_load[r] += load[phy2log[s_]]; count[r] += 1
+    new = _np.empty_like(phy2log)
+    old_rank = _np.arange(n) // spr
+    for r in range(num_ranks):
+        base = r * spr
+        stay = [s_ for s_ in range(base, base + spr) if target[s_] == r]
+        incoming = [s_ for s_ in range(n) if target[s_] == r and old_rank[s_] != r]
+        free = [s_ for s_ in range(base, base + spr) if target[s_] != r]
+        for s_ in stay:
+            new[s_] = phy2log[s_]
+        for dst, src in zip(free, incoming):
+            new[dst] = phy2log[src]
+    phy2log[:] = new
+
+
 def _prof_wait(evt, timeout=0.1):
     with torch.profiler.record_function("moeinf/plan_wait"):
         evt.wait(timeout)
@@ -1535,10 +1566,13 @@ class EplbState:
             return None
         old_np = self._current_np[target_layer]
         new_np = old_np.copy()
-        _prof_call("moeinf/plan_minmove", _rebalance_layer_inplace,
-            new_np, load_np, self._move_group.size(),
-            MinMoveEplbPolicy.tol, 2 * new_np.shape[0],
-        )
+        if os.environ.get("VLLM_PROACTIVE_POLICY", "minmove") == "lpt":
+            _prof_call("moeinf/plan_minmove", _lpt_layer_inplace, new_np, load_np, self._move_group.size())
+        else:
+            _prof_call("moeinf/plan_minmove", _rebalance_layer_inplace,
+                new_np, load_np, self._move_group.size(),
+                MinMoveEplbPolicy.tol, 2 * new_np.shape[0],
+            )
         # Audit (VLLM_PROACTIVE_AUDIT=<npz>): predicted per-rank straggler under the old and
         # the new placement, slots changed, skip reason -- joined offline with the realized
         # per-rank loads (VLLM_LOG_EXPERT_LOAD) to separate prediction error from planner
