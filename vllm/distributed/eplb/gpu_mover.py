@@ -262,7 +262,8 @@ class GpuMover:
         self.max_chunks = max(triton.cdiv(r // 4, self.BLOCK) for r in self.row_bytes)
         # per-forward GPU-side stats (no syncs until report()): changed slots, predicted
         # straggler before/after the plan, layers planned
-        self.stats = os.environ.get("VLLM_PROACTIVE_GPU_STATS", "1") == "1"
+        # diagnostics only: ~8 extra launches per layer on the launch thread (matters at <=4k tokens)
+        self.stats = os.environ.get("VLLM_PROACTIVE_GPU_STATS", "0") == "1"
         self.st_changed = torch.zeros((), dtype=torch.int64, device=device)
         self.st_old = torch.zeros((), device=device); self.st_new = torch.zeros((), device=device)
         self.st_n = 0; self._first_check = True
