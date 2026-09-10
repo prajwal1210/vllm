@@ -1736,7 +1736,7 @@ class EplbState:
                 else old_np
             )
             pulls = plan_pulls(plan.transfer_metadata, _old_for_pulls, num_local)
-            with torch.cuda.stream(self._move_stream):
+            with torch.cuda.stream(self._move_stream), torch.profiler.record_function("moeinf/move_enqueue"):
                 for _dst, _src in plan.local_copy_pairs:
                     for _w, _b in zip(expert_weights, buf):
                         _b[_dst].copy_(_w[_src], non_blocking=True)
@@ -1763,7 +1763,7 @@ class EplbState:
             # ordered by the wait_event; within the side stream, FIFO orders
             # the sends (reads of old weights) before the copy-back (writes),
             # and staging-buffer reuse by a later move is same-stream ordered.
-            with torch.cuda.stream(self._move_stream):
+            with torch.cuda.stream(self._move_stream), torch.profiler.record_function("moeinf/move_enqueue"):
                 _prof_call("moeinf/move_enqueue", execute_move_plan,
                     plan, expert_weights, buf, self._move_comm, target_layer
                 )

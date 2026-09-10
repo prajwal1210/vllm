@@ -238,6 +238,9 @@ def expert_log_end(ctx) -> None:
         R[k].append(ctx[k])
     R["kernel_ms"].append(float(kern_ms) if kern_ms is not None else float("nan"))
     R["apply_ms"].append(apply_ms)
+    # periodic flush: workers are torn down by signal at shutdown, atexit may never run
+    if len(R["pass"]) % 256 == 0:
+        _dump_expert_log()
     _log_count += 1
     if _log_count % 500 == 0:
         _dump_expert_log()
