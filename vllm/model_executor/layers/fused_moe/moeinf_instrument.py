@@ -66,7 +66,7 @@ def _rank_path(path: str, rank: int) -> str:
     return (path[:-4] if path.endswith(".npz") else path) + f"_r{rank}.npz"
 
 
-# ---- route trace + full load (logical ids, EP rank 0) -------------------------
+# ---- route trace + full load (logical ids, GLOBAL over the EP group, written by rank 0) --
 _ROUTE_PATH = os.environ.get("VLLM_RECORD_ROUTES", "")
 _FULL_LOAD_PATH = os.environ.get("VLLM_DUMP_FULL_LOAD", "")
 _route_rows: dict = {"counts": [], "pass_id": [], "layer_idx": [], "num_tokens": []}
@@ -107,7 +107,22 @@ def record_routes(router, topk_ids: torch.Tensor) -> None:
     if not (_ROUTE_PATH or _FULL_LOAD_PATH) or _capturing():
         return
     global _route_registered
-    rank, _ = _ep_rw()
+    rank, world = _ep_rw()
+    # GLOBAL histogram: under TP1 x DP every EP rank routes its own tokens, so the count
+    # is all-reduced over the EP group (sum, plus the token count) before rank 0 records
+    # it. Every rank must reach this point for every MoE layer (they do: same model, same
+    # layer order, eager). Recording arms are never timing arms, so the collective is fine.
+    n_tok = int(topk_ids.shape[0])
+    vec = torch.bincount(
+        topk_ids.reshape(-1).long(), minlength=router.global_num_experts
+    ).to(torch.int64)
+    if world > 1:
+        from vllm.distributed.parallel_state import get_ep_group
+
+        vec = torch.cat([vec, torch.tensor([n_tok], device=vec.device, dtype=torch.int64)])
+        torch.distributed.all_reduce(vec, group=get_ep_group().device_group)
+        n_tok = int(vec[-1].item())
+        vec = vec[:-1]
     if rank != 0:
         return
     if not _route_registered:
@@ -119,11 +134,7 @@ def record_routes(router, topk_ids: torch.Tensor) -> None:
             _FULL_LOAD_PATH or "-",
         )
     layer = layer_index_for(router)
-    cnt = (
-        torch.bincount(topk_ids.reshape(-1).long(), minlength=router.global_num_experts)
-        .to("cpu")
-        .numpy()
-    )
+    cnt = vec.to("cpu").numpy()
     if _FULL_LOAD_PATH:
         prev = _full_load_acc.get(layer)
         _full_load_acc[layer] = cnt.astype(np.int64) if prev is None else prev + cnt
@@ -133,7 +144,7 @@ def record_routes(router, topk_ids: torch.Tensor) -> None:
         _route_rows["counts"].append(cnt)
         _route_rows["pass_id"].append(pid)
         _route_rows["layer_idx"].append(layer)
-        _route_rows["num_tokens"].append(int(topk_ids.shape[0]))
+        _route_rows["num_tokens"].append(n_tok)
     # periodic flush: atexit is unreliable (workers get hard-killed)
     n = len(_route_rows["counts"]) if _ROUTE_PATH else sum(_route_pass.values())
     if n and n % 64 == 0:
