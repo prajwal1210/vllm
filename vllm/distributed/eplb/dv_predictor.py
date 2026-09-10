@@ -398,10 +398,12 @@ class DefaultVectorHarness:
         target = layer_idx + self.k
         if self.stride > 1:
             if (layer_idx - (self._first_layer or 0)) % self.stride == 0:
-                self._predict_batched(layer_idx, h_resid)
+                with torch.profiler.record_function(f"moeinf/predict L{layer_idx}"):
+                    self._predict_batched(layer_idx, h_resid)
         elif self.k == 1:
             if layer_idx in self.next_norm:
-                self._predict_full(layer_idx, h_resid, logits)
+                with torch.profiler.record_function(f"moeinf/predict L{layer_idx}"):
+                    self._predict_full(layer_idx, h_resid, logits)
                 self._stash_host(layer_idx + 1)
         elif (target - 1) in self.next_norm:
             # hop-k pure residual: one GEMM against the TARGET's folded router

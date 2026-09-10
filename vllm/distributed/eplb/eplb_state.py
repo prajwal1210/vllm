@@ -79,6 +79,22 @@ from .token_recorder import current_batch_keys
 logger = init_logger(__name__)
 
 
+# ---- MoEInf profiler ranges (torch.profiler.record_function; ~1 us each when no profiler) ----
+def _prof_call(name, fn, *args, **kwargs):
+    with torch.profiler.record_function(name):
+        return fn(*args, **kwargs)
+
+
+def _prof_wait(evt, timeout=0.1):
+    with torch.profiler.record_function("moeinf/plan_wait"):
+        evt.wait(timeout)
+
+
+def _prof_sync(ev):
+    with torch.profiler.record_function("moeinf/plan_evsync"):
+        ev.synchronize()
+
+
 @dataclass
 class EplbStats:
     """
@@ -1267,7 +1283,12 @@ class EplbState:
         l2p[row.long(), 0] = slots
         model_state.logical_replica_count[layer].fill_(1)
 
-    def _proactive_layer_hook(
+    def _proactive_layer_hook(self, *args, **kwargs):
+        _k = kwargs.get("layer_idx", args[0] if args else "?")
+        with torch.profiler.record_function(f"moeinf/hook L{_k}"):
+            return self._proactive_layer_hook_impl(*args, **kwargs)
+
+    def _proactive_layer_hook_impl(
         self, layer_idx: int, num_tokens: int | None = None
     ) -> None:
         """Per-layer pre-hook dispatch: advance the (recorder-aligned) pass
@@ -1434,11 +1455,11 @@ class EplbState:
             _ev0 = torch.cuda.Event(enable_timing=True)
             _ev1 = torch.cuda.Event(enable_timing=True)
             _ev0.record()
-        plan = plan_move(num_local, old_np, new_np, ep_group.rank())
-        meta = execute_move_plan(
+        plan = _prof_call("moeinf/plan_move", plan_move, num_local, old_np, new_np, ep_group.rank())
+        meta = _prof_call("moeinf/move_enqueue", execute_move_plan,
             plan, expert_weights, buffers, model_state.communicator, layer_idx
         )
-        move_from_buffer(
+        _prof_call("moeinf/move_from_buffer", move_from_buffer,
             expert_weights=expert_weights,
             expert_weights_buffers=buffers,
             transfer_metadata=meta,
@@ -1485,7 +1506,12 @@ class EplbState:
         self._t_cpu_ms.clear()
         self._t_move_ms.clear()
 
-    def _planner_task(self, target_layer: int):
+    def _planner_task(self, *args, **kwargs):
+        _k = kwargs.get("target_layer", args[0] if args else "?")
+        with torch.profiler.record_function(f"moeinf/planner_task L{_k}"):
+            return self._planner_task_impl(*args, **kwargs)
+
+    def _planner_task_impl(self, target_layer: int):
         """Plan target_layer's move from the harness's pinned prediction: event
         wait + MinMove + gain check + plan_move. Pure host work, no CUDA/NCCL
         calls -- safe to run on the planner worker thread OR inline. Returns
@@ -1495,11 +1521,11 @@ class EplbState:
             return None
         _t0 = perf_counter()
         buf, ev = ent
-        ev.synchronize()  # free on the worker; ~0 inline (2 layers of slack)
+        _prof_sync(ev)  # free on the worker; ~0 inline (2 layers of slack)
         load_np = buf.numpy()  # pinned -> zero-copy view
         old_np = self._current_np[target_layer]
         new_np = old_np.copy()
-        _rebalance_layer_inplace(
+        _prof_call("moeinf/plan_minmove", _rebalance_layer_inplace,
             new_np, load_np, self._move_group.size(),
             MinMoveEplbPolicy.tol, 2 * new_np.shape[0],
         )
@@ -1518,7 +1544,7 @@ class EplbState:
                 return None
         model_state = next(iter(self.model_states.values()))
         num_local = model_state.model.num_local_physical_experts
-        plan = plan_move(num_local, old_np, new_np, self._move_group.rank())
+        plan = _prof_call("moeinf/plan_move", plan_move, num_local, old_np, new_np, self._move_group.rank())
         dt = (perf_counter() - _t0) * 1e3
         self._fwd_cpu_ms = getattr(self, "_fwd_cpu_ms", 0.0) + dt
         if self._timing:
@@ -1550,7 +1576,12 @@ class EplbState:
             if evt is not None:
                 evt.set()
 
-    def _issue_move(self, source_layer: int, target_layer: int) -> None:
+    def _issue_move(self, *args, **kwargs):
+        _k = kwargs.get("source_layer", args[0] if args else "?")
+        with torch.profiler.record_function(f"moeinf/issue_move L{_k}"):
+            return self._issue_move_impl(*args, **kwargs)
+
+    def _issue_move_impl(self, source_layer: int, target_layer: int) -> None:
         """Issue target_layer's move on the side stream (overlaps with the compute
         of layers source_layer..target_layer); applied at target_layer.
 
@@ -1568,7 +1599,7 @@ class EplbState:
                 key = (self.pass_counter, target_layer)
                 evt = self._plan_evts.get(key)
                 if evt is not None:
-                    evt.wait(0.1)  # normally already set (2 layers of slack)
+                    _prof_wait(evt)  # normally already set (2 layers of slack)
                     res = self._plans_ready.pop(key, None)
                 else:
                     # not enqueued (first layers of a forward): plan inline
@@ -1610,7 +1641,7 @@ class EplbState:
                 if np.array_equal(old_np, new_np):
                     self._inflight[target_layer] = None
                     return
-                plan = plan_move(num_local, old_np, new_np, self._move_group.rank())
+                plan = _prof_call("moeinf/plan_move", plan_move, num_local, old_np, new_np, self._move_group.rank())
             self._fwd_moved = getattr(self, "_fwd_moved", 0) + int(
                 (old_np != new_np).sum()
             )
@@ -1642,7 +1673,7 @@ class EplbState:
             if (old_np == new_np).all():
                 self._inflight[target_layer] = None
                 return
-            plan = plan_move(num_local, old_np, new_np, self._move_group.rank())
+            plan = _prof_call("moeinf/plan_move", plan_move, num_local, old_np, new_np, self._move_group.rank())
         if plan is None:  # precomputed transition was a no-op (old == new)
             self._inflight[target_layer] = None
             return
@@ -1691,10 +1722,10 @@ class EplbState:
             # the sends (reads of old weights) before the copy-back (writes),
             # and staging-buffer reuse by a later move is same-stream ordered.
             with torch.cuda.stream(self._move_stream):
-                execute_move_plan(
+                _prof_call("moeinf/move_enqueue", execute_move_plan,
                     plan, expert_weights, buf, self._move_comm, target_layer
                 )
-                move_from_buffer(
+                _prof_call("moeinf/move_from_buffer", move_from_buffer,
                     expert_weights=expert_weights,
                     expert_weights_buffers=buf,
                     transfer_metadata=plan.transfer_metadata,
@@ -1721,7 +1752,12 @@ class EplbState:
             "new_phy2log_gpu": new_phy2log_gpu,
         }
 
-    def _apply_move(self, target_layer: int) -> None:
+    def _apply_move(self, *args, **kwargs):
+        _k = kwargs.get("target_layer", args[0] if args else "?")
+        with torch.profiler.record_function(f"moeinf/apply_move L{_k}"):
+            return self._apply_move_impl(*args, **kwargs)
+
+    def _apply_move_impl(self, target_layer: int) -> None:
         """Apply the move issued for target_layer: wait the side-stream event, copy
         buffers into the weights and update maps -- before target_layer computes."""
         st = self._inflight.pop(target_layer, None)
@@ -1742,7 +1778,7 @@ class EplbState:
         model_state = next(iter(self.model_states.values()))
         ep_group = get_ep_group().device_group
         plan = st["plan"]
-        move_from_buffer(
+        _prof_call("moeinf/move_from_buffer", move_from_buffer,
             expert_weights=model_state.model.expert_weights[target_layer],
             expert_weights_buffers=st["buf"],
             transfer_metadata=plan.transfer_metadata,
@@ -2430,7 +2466,7 @@ def _move_to_workspace(
 ) -> None:
     result = model_state.pending_result
     assert result is not None
-    move_from_buffer(
+    _prof_call("moeinf/move_from_buffer", move_from_buffer,
         expert_weights=model_state.model.expert_weights[result.layer_idx],
         expert_weights_buffers=model_state.expert_buffer,
         transfer_metadata=result.transfer_metadata,
