@@ -1805,8 +1805,13 @@ class EplbState:
         loads onto ranks so per-rank sums are even; the router's
         logical->physical gather then delivers balanced load every forward."""
         path = os.environ.get("VLLM_STATIC_BALANCE_MAP")
-        if not path or self.proactive_enabled:
+        if not path:
             return
+        if self.proactive_enabled:
+            # Stacked arm (eplb_pipe): the static EPLB map is the STARTING placement and the
+            # proactive controller moves experts from there (MinMove plans from the current
+            # physical map, so nothing else needs to know).
+            logger.info("Static balance map applied as the proactive controller's start placement")
         arr = np.asarray(np.load(path)["load"])
         model = model_state.model
         assert arr.shape == (model.num_moe_layers, model.num_logical_experts), (
