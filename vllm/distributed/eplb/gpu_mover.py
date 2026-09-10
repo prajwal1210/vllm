@@ -197,9 +197,10 @@ class GpuMover:
                 off = Li * self.layer_bytes + self.off_j[j]
                 seg = self.view8[self.rank, off:off + nb[j]]
                 new = seg.view(b.dtype).view(b.shape)
-                new.copy_(b.data)
+                # byte-level copy/check: e8m0 scales hold 0xFF codes that compare as NaN
+                seg.copy_(b.data.reshape(-1).view(torch.uint8))
                 if verify and Li == 0:
-                    assert torch.equal(new, b.data), f"re-home mismatch layer {Li} tensor {j}"
+                    assert torch.equal(seg, b.data.reshape(-1).view(torch.uint8)), f"re-home mismatch layer {Li} tensor {j}"
                 b.data = new
             model.expert_weights[Li] = list(model.moe_layers[Li].get_expert_weights())
         torch.cuda.synchronize()
