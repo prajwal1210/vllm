@@ -116,6 +116,17 @@ def record_routes(router, topk_ids: torch.Tensor) -> None:
     vec = torch.bincount(
         topk_ids.reshape(-1).long(), minlength=router.global_num_experts
     ).to(torch.int64)
+    # vLLM's profile / dummy runs (random tokens, no attention metadata) must not enter the
+    # map: they were ~1/3 of its activations. Contribute zeros but stay in the collective
+    # (ranks may disagree on dummy-vs-real under DP lockstep, so no early return).
+    try:
+        from vllm.forward_context import get_forward_context
+
+        if get_forward_context().attn_metadata is None:
+            vec = torch.zeros_like(vec)
+            n_tok = 0
+    except Exception:
+        pass
     if world > 1:
         from vllm.distributed.parallel_state import get_ep_group
 
@@ -123,7 +134,7 @@ def record_routes(router, topk_ids: torch.Tensor) -> None:
         torch.distributed.all_reduce(vec, group=get_ep_group().device_group)
         n_tok = int(vec[-1].item())
         vec = vec[:-1]
-    if rank != 0:
+    if rank != 0 or n_tok == 0:
         return
     if not _route_registered:
         atexit.register(_dump_routes)
