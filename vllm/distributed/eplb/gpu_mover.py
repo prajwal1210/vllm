@@ -518,8 +518,32 @@ class GpuMover:
             update_maps(t, self.new_map[t])
         self.issued[t] = False
 
+    def verify_replicas(self, pass_id: int) -> None:
+        """VLLM_PROACTIVE_GPU_VERIFY=2: every replica slot must hold the same bytes as its home slot.
+        Reads the home copy from the owning rank's fabric memory. Diagnostics only (host syncs)."""
+        if os.environ.get("VLLM_PROACTIVE_GPU_VERIFY", "1") != "2" or self.RR <= 0:
+            return
+        ms = self.model_state; bad = 0; checked = 0
+        for t in range(self.L):
+            p2l = ms.physical_to_logical_map[t].cpu().tolist()
+            homes = {}
+            for s, e in enumerate(p2l):
+                if (s % self.spr) < (self.spr - self.RR): homes[e] = s
+            for j in range(self.spr - self.RR, self.spr):
+                s = self.rank * self.spr + j; e = p2l[s]; h = homes.get(e)
+                if h is None: continue
+                hr, hj = h // self.spr, h % self.spr
+                for k in range(len(self.bases[t])):
+                    rb = self.row_bytes[k]; off = t * self.layer_bytes + self.off_j[k]
+                    mine = self.view8[self.rank, off + j * rb: off + (j + 1) * rb]
+                    home = self.view8[hr, off + hj * rb: off + (hj + 1) * rb]
+                    checked += 1
+                    if not torch.equal(mine, home): bad += 1
+        logger.info("REPLICA VERIFY fwd %d: %d replica tensors checked, %d mismatches", pass_id, checked, bad)
+
     def report(self, pass_id: int) -> None:
         """One sync per forward (pass boundary): log the GPU-side stats and reset."""
+        self.verify_replicas(pass_id)
         if self.dump_path and self._cur_any:
             self._dump_pass.append((pass_id, self._cur_old.clone(), self._cur_new.clone(), self._cur_chg.clone(), self._cur_pred.clone(), self._cur_map.clone()))
             self._cur_old.zero_(); self._cur_new.zero_(); self._cur_chg.zero_(); self._cur_pred.zero_(); self._cur_map.zero_(); self._cur_any = False
