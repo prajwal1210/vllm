@@ -253,6 +253,7 @@ class GpuMover:
         self.issued = [False] * self.L
         self.flag = torch.zeros(1, device=device)
         self.dist = dist
+        import atexit; atexit.register(self.dump)
         self.fused = os.environ.get("VLLM_PROACTIVE_GPU_FUSED", "1") == "1"
         nt = len(self.bases[0])
         self.row4_t = torch.tensor([r // 4 for r in self.row_bytes], dtype=torch.int32, device=device)
@@ -267,6 +268,13 @@ class GpuMover:
         self.st_changed = torch.zeros((), dtype=torch.int64, device=device)
         self.st_old = torch.zeros((), device=device); self.st_new = torch.zeros((), device=device)
         self.st_n = 0; self._first_check = True
+        # per-layer dump (VLLM_PROACTIVE_GPU_DUMP=<npz>, needs stats): predicted straggler before/after
+        # the plan, slots changed and the predicted load vector per (real forward, layer); rank 0 writes.
+        self.dump_path = os.environ.get("VLLM_PROACTIVE_GPU_DUMP")
+        self._dump_pass = []
+        self._cur_old = torch.zeros(self.L, device=device); self._cur_new = torch.zeros(self.L, device=device)
+        self._cur_chg = torch.zeros(self.L, dtype=torch.int64, device=device); self._cur_pred = torch.zeros(self.L, self.P, device=device)
+        self._cur_any = False
         logger.info("GPU mover: %d layers x %d tensors re-homed into %.1f GB fabric memory per rank "
                     "(row bytes %s), policy=%s swaps=%d gate=%.0f activations, staging x%d",
                     self.L, len(nb), total / 2**30, self.row_bytes, policy, self.swaps, self.thr, self.nbuf)
@@ -285,9 +293,12 @@ class GpuMover:
             self.st_changed += (src >= 0).sum()
             rl_old = load_gpu[cur.long()].view(self.world, self.spr).sum(1)
             rl_new = load_gpu[out.long()].view(self.world, self.spr).sum(1)
-            self.st_old += rl_old.max() / rl_old.mean().clamp_min(1e-9)
-            self.st_new += rl_new.max() / rl_new.mean().clamp_min(1e-9)
+            so = rl_old.max() / rl_old.mean().clamp_min(1e-9); sn = rl_new.max() / rl_new.mean().clamp_min(1e-9)
+            self.st_old += so; self.st_new += sn
             self.st_n += 1
+            if self.dump_path:
+                self._cur_old[t] = so; self._cur_new[t] = sn; self._cur_chg[t] = (src >= 0).sum()
+                self._cur_pred[t].copy_(load_gpu); self._cur_any = True
             if self._first_check:
                 self._first_check = False
                 logger.info("GPU planner first call: layer %d, predicted total %.0f (gate %.0f), slots changed %d, "
@@ -336,12 +347,29 @@ class GpuMover:
 
     def report(self, pass_id: int) -> None:
         """One sync per forward (pass boundary): log the GPU-side stats and reset."""
+        if self.dump_path and self._cur_any:
+            self._dump_pass.append((pass_id, self._cur_old.clone(), self._cur_new.clone(), self._cur_chg.clone(), self._cur_pred.clone()))
+            self._cur_old.zero_(); self._cur_new.zero_(); self._cur_chg.zero_(); self._cur_pred.zero_(); self._cur_any = False
+            if len(self._dump_pass) % 8 == 0:
+                self.dump()
         if not self.stats or self.st_n == 0:
             return
         n = self.st_n
         logger.info("GPU PROACTIVE fwd %d: layers planned %d, slots changed %d, predicted straggler %.2f -> %.2f",
                     pass_id, n, int(self.st_changed), float(self.st_old) / n, float(self.st_new) / n)
         self.st_changed.zero_(); self.st_old.zero_(); self.st_new.zero_(); self.st_n = 0
+
+    def dump(self) -> None:
+        if not self.dump_path or not self._dump_pass or self.rank != 0:
+            return
+        import numpy as _np
+        d = os.path.dirname(self.dump_path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        ps = self._dump_pass
+        _np.savez(self.dump_path, pass_id=_np.array([p[0] for p in ps]),
+                  pred_strag_old=torch.stack([p[1] for p in ps]).cpu().numpy(), pred_strag_new=torch.stack([p[2] for p in ps]).cpu().numpy(),
+                  changed=torch.stack([p[3] for p in ps]).cpu().numpy(), pred_load=torch.stack([p[4] for p in ps]).cpu().numpy())
 
     def flush(self, update_maps) -> None:
         for t in range(self.L):
