@@ -519,6 +519,12 @@ class EplbState:
                     m += [r * hp + j for j in range(hp)]
                     m += [(r * hp + k) % num_routed_experts for k in range(rr)]
                 return m
+        seed = os.environ.get("VLLM_MOEINF_INIT_PERM_SEED")
+        if seed is not None and num_redundant_experts == 0:
+            # MoEInf control: a seeded random permutation, loaded directly by the weight loader
+            import random
+            perm = list(range(num_routed_experts)); random.Random(int(seed)).shuffle(perm)
+            return perm
         global_physical_to_logical_map = list(range(num_routed_experts))
         global_physical_to_logical_map += [
             i % num_routed_experts for i in range(num_redundant_experts)
@@ -1471,6 +1477,11 @@ class EplbState:
                 n_glob = None
             if n_glob is None:
                 n_glob = num_tokens
+            if os.environ.get("VLLM_PROACTIVE_DEBUG") == "1" and layer_idx in (0, 1, 2, 35):
+                logger.info("DBG pass %d L%d: local_tokens=%s n_glob=%s dpm=%s gate=%s pending_issued=%s",
+                            self.pass_counter, layer_idx, num_tokens, n_glob, dpm is not None,
+                            "skip" if (n_glob is not None and n_glob < self._decode_threshold) else "run",
+                            [t for t in range(len(g.issued)) if g.issued[t]][:6])
             if n_glob is not None and n_glob < self._decode_threshold:
                 return
         with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):

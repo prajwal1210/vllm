@@ -78,14 +78,15 @@ def _ep_rows(weight: torch.Tensor, start: int, end: int, num_experts: int, n_red
     experts that is the contiguous logical range [start, end). With redundancy (MoEInf replication) a
     rank holds more slots than logical experts, so gather the logical ids named by the initial
     physical->logical map for this rank's slots (redundant slots hold copies)."""
-    if n_redundant <= 0:
-        return weight[start:end, ...]
     from vllm.distributed.eplb.eplb_state import EplbState
     from vllm.distributed.parallel_state import get_ep_group
     ep_size, ep_rank = get_ep_group().world_size, get_ep_group().rank_in_group
-    p2l = EplbState.build_initial_global_physical_to_logical_map(num_experts, n_redundant)
+    p2l = list(EplbState.build_initial_global_physical_to_logical_map(num_experts, n_redundant))
     spr = (num_experts + n_redundant) // ep_size
-    idx = torch.as_tensor(list(p2l[ep_rank * spr:(ep_rank + 1) * spr]), dtype=torch.long, device=weight.device)
+    local = p2l[ep_rank * spr:(ep_rank + 1) * spr]
+    if n_redundant <= 0 and local == list(range(start, end)):
+        return weight[start:end, ...]
+    idx = torch.as_tensor(local, dtype=torch.long, device=weight.device)
     return weight[idx, ...]
 
 
