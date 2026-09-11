@@ -69,6 +69,48 @@ def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constexpr,
 
 
 @triton.jit
+def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constexpr,
+                         R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
+    """Bounded best-pair swaps on the predicted load: up to K times take the busiest rank hi and the
+    emptiest rank lo and swap the (slot on hi, slot on lo) pair that minimizes max(new hi load,
+    new lo load); stop when no pair lowers the current max. Fixes MinMove's hottest<->coldest miss
+    (ranks [10,5,5] vs [9,2,1]: 10<->1 is rejected while 5<->1 balances). No-op below thr."""
+    slots = tl.arange(0, P)
+    ranks = tl.arange(0, R)
+    idx = tl.arange(0, SPR)
+    orig = tl.load(cur_ptr + slots)
+    cur = orig
+    total = tl.sum(tl.load(load_ptr + slots), axis=0)
+    active = total >= thr
+    for it in range(K):
+        per = tl.load(load_ptr + cur)
+        per2 = tl.reshape(per, [R, SPR])
+        rl = tl.sum(per2, axis=1)
+        mx = tl.max(rl, axis=0); mn = tl.min(rl, axis=0)
+        hi = tl.min(tl.where(rl == mx, ranks, R), axis=0)
+        lo = tl.min(tl.where(rl == mn, ranks, R), axis=0)
+        ph = tl.sum(tl.where(ranks[:, None] == hi, per2, 0.0), axis=0)   # [SPR] slot loads on hi
+        pl = tl.sum(tl.where(ranks[:, None] == lo, per2, 0.0), axis=0)   # [SPR] slot loads on lo
+        d = ph[:, None] - pl[None, :]                                      # load moved hi -> lo per pair
+        nm = tl.maximum(mx - d, mn + d)
+        nm = tl.where(d > 0, nm, float("inf"))
+        best = tl.min(tl.min(nm, axis=1), axis=0)
+        ii = idx[:, None] + tl.zeros([SPR, SPR], tl.int32)
+        jj = idx[None, :] + tl.zeros([SPR, SPR], tl.int32)
+        hit = nm == best
+        si = tl.min(tl.min(tl.where(hit, ii, SPR), axis=1), axis=0)
+        sj = tl.min(tl.min(tl.where(hit & (ii == si), jj, SPR), axis=1), axis=0)
+        sh = hi * SPR + si
+        sl = lo * SPR + sj
+        ok = active & (hi != lo) & (best < mx)
+        eh = tl.sum(tl.where(slots == sh, cur, 0), axis=0)
+        el = tl.sum(tl.where(slots == sl, cur, 0), axis=0)
+        cur = tl.where(ok & (slots == sh), el, tl.where(ok & (slots == sl), eh, cur))
+    tl.store(out_ptr + slots, cur)
+    tl.store(src_ptr + slots, _src_table(orig, cur, slots, P))
+
+
+@triton.jit
 def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr,
                     R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
     """Full capacity-balanced LPT re-placement on the predicted load; stay-put experts keep
@@ -288,6 +330,8 @@ class GpuMover:
         out, src = self.new_map[t], self.src[t]
         if self.policy == "lpt":
             lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, R=self.world, P=self.P, SPR=self.spr)
+        elif self.policy == "bestpair":
+            bestpair_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         else:
             swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         if self.stats:
