@@ -274,6 +274,7 @@ class GpuMover:
         self._dump_pass = []
         self._cur_old = torch.zeros(self.L, device=device); self._cur_new = torch.zeros(self.L, device=device)
         self._cur_chg = torch.zeros(self.L, dtype=torch.int64, device=device); self._cur_pred = torch.zeros(self.L, self.P, device=device)
+        self._cur_map = torch.zeros(self.L, self.P, dtype=torch.int32, device=device)  # planned map (physical -> logical) per layer
         self._cur_any = False
         logger.info("GPU mover: %d layers x %d tensors re-homed into %.1f GB fabric memory per rank "
                     "(row bytes %s), policy=%s swaps=%d gate=%.0f activations, staging x%d",
@@ -298,7 +299,7 @@ class GpuMover:
             self.st_n += 1
             if self.dump_path:
                 self._cur_old[t] = so; self._cur_new[t] = sn; self._cur_chg[t] = (src >= 0).sum()
-                self._cur_pred[t].copy_(load_gpu); self._cur_any = True
+                self._cur_pred[t].copy_(load_gpu); self._cur_map[t].copy_(out); self._cur_any = True
             if self._first_check:
                 self._first_check = False
                 logger.info("GPU planner first call: layer %d, predicted total %.0f (gate %.0f), slots changed %d, "
@@ -348,8 +349,8 @@ class GpuMover:
     def report(self, pass_id: int) -> None:
         """One sync per forward (pass boundary): log the GPU-side stats and reset."""
         if self.dump_path and self._cur_any:
-            self._dump_pass.append((pass_id, self._cur_old.clone(), self._cur_new.clone(), self._cur_chg.clone(), self._cur_pred.clone()))
-            self._cur_old.zero_(); self._cur_new.zero_(); self._cur_chg.zero_(); self._cur_pred.zero_(); self._cur_any = False
+            self._dump_pass.append((pass_id, self._cur_old.clone(), self._cur_new.clone(), self._cur_chg.clone(), self._cur_pred.clone(), self._cur_map.clone()))
+            self._cur_old.zero_(); self._cur_new.zero_(); self._cur_chg.zero_(); self._cur_pred.zero_(); self._cur_map.zero_(); self._cur_any = False
             if len(self._dump_pass) % 8 == 0:
                 self.dump()
         if not self.stats or self.st_n == 0:
@@ -369,7 +370,8 @@ class GpuMover:
         ps = self._dump_pass
         _np.savez(self.dump_path, pass_id=_np.array([p[0] for p in ps]),
                   pred_strag_old=torch.stack([p[1] for p in ps]).cpu().numpy(), pred_strag_new=torch.stack([p[2] for p in ps]).cpu().numpy(),
-                  changed=torch.stack([p[3] for p in ps]).cpu().numpy(), pred_load=torch.stack([p[4] for p in ps]).cpu().numpy())
+                  changed=torch.stack([p[3] for p in ps]).cpu().numpy(), pred_load=torch.stack([p[4] for p in ps]).cpu().numpy(),
+                  new_map=torch.stack([p[5] for p in ps]).cpu().numpy())
 
     def flush(self, update_maps) -> None:
         for t in range(self.L):
