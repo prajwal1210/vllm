@@ -72,6 +72,23 @@ from .utils import (
 )
 
 
+
+def _ep_rows(weight: torch.Tensor, start: int, end: int, num_experts: int, n_redundant: int) -> torch.Tensor:
+    """Rows of a fused [E, ...] expert tensor for this rank's LOCAL PHYSICAL slots. Without redundant
+    experts that is the contiguous logical range [start, end). With redundancy (MoEInf replication) a
+    rank holds more slots than logical experts, so gather the logical ids named by the initial
+    physical->logical map for this rank's slots (redundant slots hold copies)."""
+    if n_redundant <= 0:
+        return weight[start:end, ...]
+    from vllm.distributed.eplb.eplb_state import EplbState
+    from vllm.distributed.parallel_state import get_ep_group
+    ep_size, ep_rank = get_ep_group().world_size, get_ep_group().rank_in_group
+    p2l = EplbState.build_initial_global_physical_to_logical_map(num_experts, n_redundant)
+    spr = (num_experts + n_redundant) // ep_size
+    idx = torch.as_tensor(list(p2l[ep_rank * spr:(ep_rank + 1) * spr]), dtype=torch.long, device=weight.device)
+    return weight[idx, ...]
+
+
 class OAIAttention(nn.Module):
     # Override to switch RoPE convention. gpt-oss uses NeoX (chunk halves);
     # privacy-filter and similar derivatives use GPT-J (interleaved pairs).
@@ -417,6 +434,8 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
         use_ep = self.parallel_config.enable_expert_parallel
         num_experts = self.config.num_local_experts
+        n_redundant = int(getattr(self.parallel_config.eplb_config, "num_redundant_experts", 0) or 0)
+        ep_rows = lambda w: _ep_rows(w, ep_rank_start, ep_rank_end, num_experts, n_redundant)  # noqa: E731
 
         # In MoE, we need to flatten the tensor parallel size across the data
         # parallel size when EP is disabled.
@@ -448,7 +467,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
             if ".w13_weight_scale" in name:
                 # Handle MLP gate and up projection weights scale
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = ep_rows(weight)
                 else:
                     narrow_weight = weight[:, 2 * tp_rank_start : 2 * tp_rank_end, ...]
 
@@ -466,7 +485,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
             elif ".w2_weight_scale" in name:
                 # Handle MLP down projection weights
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = ep_rows(weight)
                 else:
                     narrow_weight = weight[
                         ...,
@@ -496,7 +515,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 # Extract gate and up projection parts
                 # since the weight is shuffled, we can slice directly
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = ep_rows(weight)
                 else:
                     narrow_weight = weight[:, 2 * tp_rank_start : 2 * tp_rank_end, ...]
 
@@ -519,7 +538,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                     num_experts, -1, intermediate_size // 2
                 ).contiguous()
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = ep_rows(weight)
                 else:
                     narrow_weight = weight[..., tp_rank_start // 2 : tp_rank_end // 2]
 
@@ -538,7 +557,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 # Handle MLP gate and up projection biases
                 # Extract gate and up projection bias parts
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = ep_rows(weight)
                 else:
                     narrow_weight = weight[:, 2 * tp_rank_start : 2 * tp_rank_end]
 
@@ -558,7 +577,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 if use_ep:
-                    weight = weight[ep_rank_start:ep_rank_end, ...]
+                    weight = ep_rows(weight)
                 else:
                     # (only load on rank 0 to avoid duplication)
                     if tp_rank != 0:
@@ -610,6 +629,8 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
         use_ep = self.parallel_config.enable_expert_parallel
         num_experts = self.config.num_local_experts
+        n_redundant = int(getattr(self.parallel_config.eplb_config, "num_redundant_experts", 0) or 0)
+        ep_rows = lambda w: _ep_rows(w, ep_rank_start, ep_rank_end, num_experts, n_redundant)  # noqa: E731
 
         if use_ep:
             tp_rank = get_tensor_model_parallel_rank()
@@ -762,7 +783,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                         ).contiguous()
 
                 if use_ep:
-                    sliced_weight = loaded_weight[ep_rank_start:ep_rank_end, ...]
+                    sliced_weight = loaded_ep_rows(weight)
                 else:
                     if is_w13:
                         if expert_id is None:
@@ -799,7 +820,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
             elif name.endswith(".w13_weight") and moe_quant_method == "fp8":
                 if use_ep:
-                    narrow_weight = loaded_weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = loaded_ep_rows(weight)
                 else:
                     if expert_id is None:
                         narrow_weight = loaded_weight[
@@ -828,7 +849,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 # Check if this is per-channel or per-tensor scale
                 if loaded_weight.numel() > 1 and loaded_weight.dim() == 1:
                     if use_ep:
-                        narrow_weight = loaded_weight[ep_rank_start:ep_rank_end, ...]
+                        narrow_weight = loaded_ep_rows(weight)
                     else:
                         narrow_weight = loaded_weight[
                             2 * tp_rank_start : 2 * tp_rank_end
@@ -858,7 +879,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
             elif name.endswith(".w2_weight") and moe_quant_method == "fp8":
                 if use_ep:
-                    narrow_weight = loaded_weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = loaded_ep_rows(weight)
                 else:
                     if expert_id is None:
                         narrow_weight = loaded_weight[..., tp_rank_start:tp_rank_end]
@@ -881,7 +902,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 param = params_dict[fused_name]
 
                 if use_ep:
-                    narrow_weight = loaded_weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = loaded_ep_rows(weight)
                 else:
                     narrow_weight = loaded_weight
 
@@ -898,7 +919,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 is_w13_bias = name.endswith(".w13_bias")
 
                 if use_ep:
-                    sliced_weight = loaded_weight[ep_rank_start:ep_rank_end, ...]
+                    sliced_weight = loaded_ep_rows(weight)
                 else:
                     if is_w13_bias:
                         if expert_id is None:
@@ -1051,7 +1072,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 # Handle MLP gate and up projection weights
                 # Extract gate and up projection parts
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = ep_rows(weight)
                 else:
                     narrow_weight = weight[:, :, 2 * tp_rank_start : 2 * tp_rank_end]
 
@@ -1064,7 +1085,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
             elif ".w2_weight" in name:
                 # Handle MLP down projection weights
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = ep_rows(weight)
                 else:
                     narrow_weight = weight[:, tp_rank_start:tp_rank_end, :]
                 narrow_weight = narrow_weight.permute(0, 2, 1).contiguous()
@@ -1077,7 +1098,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 # Handle MLP gate and up projection biases
                 # Extract gate and up projection bias parts
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = ep_rows(weight)
                 else:
                     narrow_weight = weight[:, 2 * tp_rank_start : 2 * tp_rank_end]
 
@@ -1088,7 +1109,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
             elif ".w2_bias" in name:
                 # Handle MLP down projection bias
                 if use_ep:
-                    weight = weight[ep_rank_start:ep_rank_end, ...]
+                    weight = ep_rows(weight)
                 else:
                     # (only load on rank 0 to avoid duplication)
                     if tp_rank != 0:
