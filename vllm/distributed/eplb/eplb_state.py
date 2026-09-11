@@ -1477,7 +1477,8 @@ class EplbState:
                 n_glob = None
             if n_glob is None:
                 n_glob = num_tokens
-            if os.environ.get("VLLM_PROACTIVE_DEBUG") == "1" and layer_idx in (0, 1, 2, 35):
+            _dbg = os.environ.get("VLLM_PROACTIVE_DEBUG", "0")
+            if _dbg == "2" or (_dbg == "1" and layer_idx in (0, 1, 2, 35)):
                 logger.info("DBG pass %d L%d: local_tokens=%s n_glob=%s dpm=%s gate=%s pending_issued=%s",
                             self.pass_counter, layer_idx, num_tokens, n_glob, dpm is not None,
                             "skip" if (n_glob is not None and n_glob < self._decode_threshold) else "run",
@@ -1486,6 +1487,8 @@ class EplbState:
                 return
         with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):
             g.apply(layer_idx, upd)
+        if os.environ.get("VLLM_PROACTIVE_DEBUG", "0") == "2":
+            logger.info("DBG pass %d L%d: apply done", self.pass_counter, layer_idx)
         # Issue LEAD layers ahead (default 2; the DV harness predicts DV_K=3 ahead, so the load
         # for layer_idx+2 exists): the side-stream pulls + barrier get an extra layer to finish
         # before layer t's apply waits on them. Correct for any lead: the barrier still precedes
@@ -1499,6 +1502,8 @@ class EplbState:
                 if load is not None and load.is_cuda:
                     with torch.profiler.record_function(f"moeinf/gpu_issue L{t}"):
                         g.issue(t, load)
+                    if os.environ.get("VLLM_PROACTIVE_DEBUG", "0") == "2":
+                        logger.info("DBG pass %d L%d: issued L%d", self.pass_counter, layer_idx, t)
 
     def _compute_placement(self, model_state, source_layer: int, target_layer: int,
                            return_pred: bool = False):
