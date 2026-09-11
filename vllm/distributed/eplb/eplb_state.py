@@ -502,6 +502,23 @@ class EplbState:
                 where each integer is the index of the logical expert
                 that the corresponding physical expert maps to.
         """
+        # MoEInf replication layout (VLLM_PROACTIVE_REDUNDANT_LAYOUT=1): rank r holds its SPR-RR home
+        # experts [r*hp, (r+1)*hp) in its first slots and RR redundant copies (of its own homes, until
+        # the planner re-fills them) in its last slots. Every expert has exactly one home.
+        if os.environ.get("VLLM_PROACTIVE_REDUNDANT_LAYOUT", "0") == "1" and num_redundant_experts > 0:
+            try:
+                from vllm.distributed.parallel_state import get_ep_group
+                world = int(get_ep_group().world_size)
+            except Exception:  # noqa: BLE001
+                world = 0
+            P = num_routed_experts + num_redundant_experts
+            if world > 0 and P % world == 0 and num_redundant_experts % world == 0 and num_routed_experts % world == 0:
+                spr = P // world; rr = num_redundant_experts // world; hp = spr - rr
+                m: list[int] = []
+                for r in range(world):
+                    m += [r * hp + j for j in range(hp)]
+                    m += [(r * hp + k) % num_routed_experts for k in range(rr)]
+                return m
         global_physical_to_logical_map = list(range(num_routed_experts))
         global_physical_to_logical_map += [
             i % num_routed_experts for i in range(num_redundant_experts)
@@ -1314,16 +1331,20 @@ class EplbState:
 
     def _update_layer_maps_gpu(self, model_state, layer: int, phy2log_row) -> None:
         """In-place per-layer map update from a physical_to_logical row, entirely on
-        GPU (no CPU sync). Valid for the no-redundancy case (1 replica/expert)."""
+        GPU (no CPU sync); handles replicas (several slots per logical expert)."""
         device = model_state.physical_to_logical_map.device
         row = phy2log_row.to(device)
         model_state.physical_to_logical_map[layer].copy_(row)
         l2p = model_state.logical_to_physical_map[layer]
+        E = l2p.shape[0]
         l2p.fill_(-1)
-        slots = torch.arange(row.shape[0], device=device, dtype=l2p.dtype)
-        # no-redundancy: logical row[s] lives at physical slot s -> l2p[row[s],0]=s
-        l2p[row.long(), 0] = slots
-        model_state.logical_replica_count[layer].fill_(1)
+        cnt = torch.bincount(row.long(), minlength=E)
+        order = torch.argsort(row.long(), stable=True)          # slots grouped by logical id
+        vals = row.long()[order]
+        starts = torch.cumsum(cnt, 0) - cnt
+        pos = torch.arange(row.shape[0], device=device) - starts[vals]
+        l2p[vals, pos] = order.to(l2p.dtype)
+        model_state.logical_replica_count[layer].copy_(cnt.to(model_state.logical_replica_count.dtype))
 
     def _proactive_layer_hook(self, *args, **kwargs):
         _k = kwargs.get("layer_idx", args[0] if args else "?")

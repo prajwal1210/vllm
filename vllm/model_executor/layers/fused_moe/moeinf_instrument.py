@@ -213,9 +213,10 @@ def expert_log_begin(router, topk_ids: torch.Tensor):
     # [rank*epr, (rank+1)*epr), which is exactly what the kernel computes here.
     rank, world = _ep_rw()
     E = router.global_num_experts
-    epr = max(1, E // world)
+    P = E + int(os.environ.get("VLLM_MOEINF_REDUNDANT_TOTAL", "0"))   # physical slots (replicas included)
+    epr = max(1, P // world)
     lo = rank * epr
-    ld = torch.bincount(topk_ids.reshape(-1).long(), minlength=E).float()[lo : lo + epr]
+    ld = torch.bincount(topk_ids.reshape(-1).long(), minlength=P).float()[lo : lo + epr]
     nz = ld[ld > 0]
     ctx = {
         "layer": layer_index_for(router),
