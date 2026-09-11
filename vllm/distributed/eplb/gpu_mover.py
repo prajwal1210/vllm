@@ -435,7 +435,7 @@ class GpuMover:
         self.dump_path = os.environ.get("VLLM_PROACTIVE_GPU_DUMP")
         self._dump_pass = []
         self._cur_old = torch.zeros(self.L, device=device); self._cur_new = torch.zeros(self.L, device=device)
-        self._cur_chg = torch.zeros(self.L, dtype=torch.int64, device=device); self._cur_pred = torch.zeros(self.L, self.P, device=device)
+        self._cur_chg = torch.zeros(self.L, dtype=torch.int64, device=device); self._cur_pred = torch.zeros(self.L, self.E, device=device)   # predicted load is per LOGICAL expert
         self._cur_map = torch.zeros(self.L, self.P, dtype=torch.int32, device=device)  # planned map (physical -> logical) per layer
         self._cur_any = False
         logger.info("GPU mover: %d layers x %d tensors re-homed into %.1f GB fabric memory per rank "
