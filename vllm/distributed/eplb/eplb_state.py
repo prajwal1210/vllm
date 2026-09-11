@@ -1422,19 +1422,36 @@ class EplbState:
             if target < num_layers:
                 self._issue_move(layer_idx, target)
         elif self.proactive_mode == "gpu":
-            self._gpu_hook(layer_idx)
+            self._gpu_hook(layer_idx, num_tokens)
         else:  # per_layer_sync
             self._place_layer_sync(layer_idx)
 
-    def _gpu_hook(self, layer_idx: int) -> None:
+    def _gpu_hook(self, layer_idx: int, num_tokens: int | None = None) -> None:
         """GPU-side planner + peer-pull mover: apply layer_idx's pending move, then plan and
-        pull layer_idx+1 from the predictor's global GPU load. No host sync anywhere."""
+        pull layer_idx+LEAD from the predictor's global GPU load. No host sync anywhere."""
         g = self._gpu
         model_state = next(iter(self.model_states.values()))
         upd = lambda t, row: self._update_layer_maps_gpu(model_state, t, row)
         if layer_idx == 0:
             g.report(self.pass_counter)
             g.flush(upd)
+        # Rank-consistent CPU gate: vLLM's DP metadata holds every rank's token count for this
+        # forward (same vector on all ranks, on the CPU), so decode / dummy passes skip the whole
+        # controller step -- no planner, pulls, barrier or apply launches -- without any sync and
+        # with every rank deciding identically (the side-stream barrier needs that).
+        if self._gate_invert:
+            n_glob = None
+            try:
+                from vllm.forward_context import get_forward_context
+                dpm = getattr(get_forward_context(), "dp_metadata", None)
+                if dpm is not None:
+                    n_glob = int(dpm.num_tokens_across_dp_cpu.max())
+            except Exception:  # noqa: BLE001
+                n_glob = None
+            if n_glob is None:
+                n_glob = num_tokens
+            if n_glob is not None and n_glob < self._decode_threshold:
+                return
         with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):
             g.apply(layer_idx, upd)
         # Issue LEAD layers ahead (default 2; the DV harness predicts DV_K=3 ahead, so the load
