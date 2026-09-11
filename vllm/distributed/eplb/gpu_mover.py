@@ -366,7 +366,7 @@ class GpuMover:
         d = os.path.dirname(self.dump_path)
         if d:
             os.makedirs(d, exist_ok=True)
-        ps = self._dump_pass; tmp = self.dump_path + ".tmp.npz"
+        ps = self._dump_pass; tmp = f"{self.dump_path}.tmp{os.getpid()}.npz"
         _np.savez(tmp, pass_id=_np.array([p[0] for p in ps]),
                   pred_strag_old=torch.stack([p[1] for p in ps]).cpu().numpy(), pred_strag_new=torch.stack([p[2] for p in ps]).cpu().numpy(),
                   changed=torch.stack([p[3] for p in ps]).cpu().numpy(), pred_load=torch.stack([p[4] for p in ps]).cpu().numpy(),

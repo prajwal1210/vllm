@@ -118,8 +118,9 @@ if _HAS_TRITON:
 # GPU). Plain bucket lookup -> shape-adaptive, NO @triton.autotune runtime re-tune.
 def _savez_atomic(path: str, **arrays) -> None:
     """Write <path>.tmp.npz then rename: a worker killed mid-write never leaves a corrupt npz."""
-    np.savez(path + ".tmp.npz", **arrays)
-    os.replace(path + ".tmp.npz", path)
+    tmp = f"{path}.tmp{os.getpid()}.npz"   # per-process temp: several workers may write the same path
+    np.savez(tmp, **arrays)
+    os.replace(tmp, path)
 
 
 def _topk_cfg(n: int) -> tuple[int, int]:
@@ -772,8 +773,11 @@ class DefaultVectorHarness:
         if not self.dump_path or not self._rec_recall:
             return
         os.makedirs(os.path.dirname(self.dump_path) or ".", exist_ok=True)
+        # one file per DP rank (each rank scores its own text): <path>_r<rank>.npz
+        rank = int(os.environ.get("VLLM_DP_RANK", "0"))
+        path = (self.dump_path[:-4] if self.dump_path.endswith(".npz") else self.dump_path) + f"_r{rank}.npz"
         _savez_atomic(
-            self.dump_path,
+            path,
             pass_id=np.asarray(self._rec_pass, dtype=np.int64),
             layer=np.asarray(self._rec_layer, dtype=np.int64),
             recall=np.asarray(self._rec_recall, dtype=np.float32),
@@ -786,7 +790,7 @@ class DefaultVectorHarness:
             hop=np.asarray(self._rec_hop, dtype=np.int64),
             scheme=np.asarray(self._rec_scheme, dtype=np.int64),
         )
-        print(f"[dv] wrote {len(self._rec_recall)} records -> {self.dump_path}")
+        print(f"[dv] wrote {len(self._rec_recall)} records -> {path}")
 
 
 # Module-global singleton (one engine/worker process).

@@ -68,7 +68,7 @@ def _rank_path(path: str, rank: int) -> str:
 
 def _savez_atomic(path: str, **arrays) -> None:
     """Write <path>.tmp then rename: a worker killed mid-write never leaves a corrupt npz."""
-    tmp = path + ".tmp.npz"
+    tmp = f"{path}.tmp{os.getpid()}.npz"   # per-process temp name
     np.savez(tmp, **arrays)
     os.replace(tmp, path)
 
