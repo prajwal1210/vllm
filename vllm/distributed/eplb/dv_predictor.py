@@ -430,6 +430,14 @@ class DefaultVectorHarness:
                 self._store_load(target, ids)
                 self._stash_host(target)
 
+    def warmup(self, device) -> None:
+        """Compile the predictor's Triton top-k before serving (the first real forward otherwise pays the JIT)."""
+        try:
+            _route_topk(torch.zeros(8, self.num_experts, device=device), self.top_k, renormalize=False)
+            torch.cuda.synchronize()
+        except Exception as ex:  # noqa: BLE001
+            logger.warning("DV predictor warm-up skipped: %r", ex)
+
     def _skip_small_pass(self, local_tokens: int) -> bool:
         thr = getattr(self, "_pass_threshold", None)
         if thr is None:

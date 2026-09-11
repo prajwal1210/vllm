@@ -834,6 +834,8 @@ class EplbState:
                     int(os.environ.get("VLLM_PROACTIVE_GPU_SWAPS", "8")),
                     float(self._decode_threshold * _k) if self._gate_invert else 0.0,
                 )
+                if _h is not None and hasattr(_h, "warmup"):
+                    _h.warmup(self.device)
 
     def prepare_forward(
         self,

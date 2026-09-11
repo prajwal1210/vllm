@@ -441,6 +441,37 @@ class GpuMover:
         logger.info("GPU mover: %d layers x %d tensors re-homed into %.1f GB fabric memory per rank "
                     "(row bytes %s), policy=%s swaps=%d gate=%.0f activations, staging x%d",
                     self.L, len(nb), total / 2**30, self.row_bytes, policy, self.swaps, self.thr, self.nbuf)
+        self.warmup()
+
+    def warmup(self) -> None:
+        """Compile every Triton kernel the controller launches (planner for this policy, pull, apply, map
+        update) with a no-op plan on layer 0 -- identical map, empty source table -- so the first real
+        forward under serving does not stall for tens of seconds of JIT (seen: 43 s at EP16)."""
+        import time as _t
+        t0 = _t.time(); t = 0
+        cur = self.model_state.physical_to_logical_map[t]
+        out = torch.empty_like(self.new_map[t]); src = torch.empty_like(self.src[t])
+        zero = torch.zeros(self.E, device=cur.device)
+        if self.policy == "replicate" and self.RR > 0:
+            replicate_plan_kernel[(1,)](zero, cur, out, src, 1.0, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
+        elif self.policy == "lpt":
+            lpt_plan_kernel[(1,)](zero, cur, out, src, 1.0, R=self.world, P=self.P, SPR=self.spr)
+        elif self.policy in ("bestpair", "replicate"):
+            bestpair_plan_kernel[(1,)](zero, cur, out, src, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+        else:
+            swap_plan_kernel[(1,)](zero, cur, out, src, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+        src.fill_(-1); out.copy_(cur)                       # thr=1 > total 0 -> no-op plan; make it explicit
+        st = self.stage[0]
+        if self.fused:
+            pull_all_kernel[(len(st), self.spr, self.max_chunks)](
+                src, self.view32, self.stage_ptrs[0], self.off4_t[t], self.row4_t, self.rank_stride4, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+            apply_all_kernel[(len(st), self.spr, self.max_chunks)](
+                src, self.stage_ptrs[0], self.w_ptrs[t], self.row4_t, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+            ms = self.model_state; l2p = ms.logical_to_physical_map[t]
+            map_update_kernel[(1,)](out, ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
+                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2)
+        torch.cuda.synchronize()
+        logger.info("GPU mover: kernels compiled/warm in %.1f s", _t.time() - t0)
 
     def _rank_loads(self, load_gpu: torch.Tensor, p2l: torch.Tensor) -> torch.Tensor:
         """Per-rank effective load under map p2l: each replica of an expert carries load/replicas."""
