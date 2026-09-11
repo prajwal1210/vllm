@@ -211,24 +211,244 @@ def apply_all_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank, SPR: tl.con
 
 
 @triton.jit
-def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, P: tl.constexpr, E: tl.constexpr,
-                      MAXR_POW2: tl.constexpr):
+def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
+                      SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr):
     """Fused per-layer map flip with replicas: p2l[:] = row; l2p[e, 0..cnt[e]) = the slots holding e
-    (any order; the router splits tokens across them by a token-index hash), the rest -1; cnt[e]."""
-    slots = tl.arange(0, P)
+    (any order; the router splits tokens across them by a token-index hash), the rest -1; cnt[e].
+    Slots are iterated in a padded space of R x SPP (SPP = next power of two >= SPR); pad entries are
+    masked out and never stored."""
+    sp = tl.arange(0, R * SPP)
+    j = sp % SPP
+    valid = j < SPR
+    real = (sp // SPP) * SPR + j
     experts = tl.arange(0, E)
     ks = tl.arange(0, MAXR_POW2)
-    row = tl.load(row_ptr + slots)
-    tl.store(p2l_ptr + slots, row)
-    eq = row[None, :] == experts[:, None]                          # [E, P]
+    row = tl.load(row_ptr + real, mask=valid, other=-1)
+    tl.store(p2l_ptr + real, row, mask=valid)
+    eq = row[None, :] == experts[:, None]                          # [E, R*SPP]; pads (-1) never match
     eqi = eq.to(tl.int32)
     cnt = tl.sum(eqi, axis=1)                                      # [E]
-    pos = tl.cumsum(eqi, axis=1) - 1                               # [E, P] replica index within its expert
+    pos = tl.cumsum(eqi, axis=1) - 1                               # replica index within its expert
     base = experts.to(tl.int64)[:, None] * L2P_STRIDE
-    # the two stores touch disjoint entries: k >= cnt[e] gets -1, k < cnt[e] gets a slot
     tl.store(l2p_ptr + base + ks[None, :], tl.full([E, MAXR_POW2], -1, tl.int32),
              mask=(ks[None, :] < L2P_STRIDE) & (ks[None, :] >= cnt[:, None]))
-    tl.store(l2p_ptr + base + pos, slots[None, :] + tl.zeros([E, P], tl.int32), mask=eq)
+    tl.store(l2p_ptr + base + pos, real[None, :] + tl.zeros([E, R * SPP], tl.int32), mask=eq)
+    tl.store(cnt_ptr + experts, cnt)
+
+
+@triton.jit
+def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constexpr, RR: tl.constexpr,
+                          R: tl.constexpr, SPR: tl.constexpr, SPP: tl.constexpr, E: tl.constexpr):
+    """Replication + swaps on the predicted load. Slot layout: on every rank the first SPR-RR slots
+    are HOME slots (every expert has exactly one home) and the last RR slots are REDUNDANT slots.
+    Phase A re-fills the RR*R redundant slots from scratch: repeatedly give one more copy to the
+    expert with the largest per-replica load, on the least-loaded rank that has a free redundant slot
+    and does not already hold that expert. Phase B: best-pair swaps between home slots of the
+    busiest and emptiest rank on the effective (per-replica) loads. No-op below thr.
+    Slots live in a padded space of R x SPP (SPP = next power of two >= SPR); pad entries carry
+    cur = -2, per = 0 and are never selected or stored."""
+    sp = tl.arange(0, R * SPP)
+    j = sp % SPP
+    valid = j < SPR
+    real = (sp // SPP) * SPR + j
+    ranks = tl.arange(0, R)
+    experts = tl.arange(0, E)
+    idx = tl.arange(0, SPP)
+    orig = tl.load(cur_ptr + real, mask=valid, other=-1)
+    load = tl.load(load_ptr + experts)
+    total = tl.sum(load, axis=0)
+    active = total >= thr
+    srank = sp // SPP
+    home = valid & (j < (SPR - RR))
+    cur = tl.where(home, orig, tl.where(valid, -1, -2))
+    per = tl.where(home, tl.load(load_ptr + tl.maximum(orig, 0)), 0.0)
+    reps = tl.full([E], 1, tl.int32)
+    sat = tl.zeros([E], tl.int32)
+    filled = 0
+    for it in range(RR * R + 8):
+        prl = tl.where(sat > 0, -1.0, load / reps.to(tl.float32))
+        mx = tl.max(prl, axis=0)
+        e_sel = tl.min(tl.where(prl == mx, experts, E), axis=0)
+        le = tl.sum(tl.where(experts == e_sel, load, 0.0), axis=0)
+        re = tl.sum(tl.where(experts == e_sel, reps, 0), axis=0)
+        onrank = srank[None, :] == ranks[:, None]                                        # [R, R*SPP]
+        holds = tl.sum(tl.where(onrank & (cur[None, :] == e_sel), 1, 0), axis=1)         # [R]
+        free = tl.sum(tl.where(onrank & (cur[None, :] == -1), 1, 0), axis=1)             # [R]
+        rl = tl.sum(tl.where(onrank, per[None, :], 0.0), axis=1)                         # [R]
+        cand = tl.where((holds == 0) & (free > 0), rl, float("inf"))
+        mn = tl.min(cand, axis=0)
+        nocand = mn == float("inf")
+        ok = active & (filled < RR * R) & (mx > 0) & (nocand == 0)
+        r_sel = tl.min(tl.where(cand == mn, ranks, R), axis=0)
+        s_sel = tl.min(tl.where((cur == -1) & (srank == r_sel), sp, R * SPP), axis=0)
+        new_per = le / (re + 1).to(tl.float32)
+        cur = tl.where(ok & (sp == s_sel), e_sel, cur)
+        per = tl.where(ok & (cur == e_sel), new_per, per)
+        reps = tl.where(ok & (experts == e_sel), reps + 1, reps)
+        sat = tl.where(nocand & (mx > 0) & (experts == e_sel), 1, sat)
+        filled = filled + tl.where(ok, 1, 0)
+    # any redundant slot still free keeps what it held (always a valid expert); pads stay negative
+    cur = tl.where(cur == -1, orig, cur)
+    # ---- phase B: best-pair swaps among HOME slots on effective loads
+    homeidx = idx < (SPR - RR)
+    for it in range(K):
+        per2 = tl.reshape(per, [R, SPP])
+        rl = tl.sum(per2, axis=1)
+        mx = tl.max(rl, axis=0)
+        mn = tl.min(rl, axis=0)
+        hi = tl.min(tl.where(rl == mx, ranks, R), axis=0)
+        lo = tl.min(tl.where(rl == mn, ranks, R), axis=0)
+        ph = tl.sum(tl.where(ranks[:, None] == hi, per2, 0.0), axis=0)
+        pl = tl.sum(tl.where(ranks[:, None] == lo, per2, 0.0), axis=0)
+        d = ph[:, None] - pl[None, :]
+        nm = tl.maximum(mx - d, mn + d)
+        nm = tl.where((d > 0) & homeidx[:, None] & homeidx[None, :], nm, float("inf"))
+        best = tl.min(tl.min(nm, axis=1), axis=0)
+        ii = idx[:, None] + tl.zeros([SPP, SPP], tl.int32)
+        jj = idx[None, :] + tl.zeros([SPP, SPP], tl.int32)
+        hit = nm == best
+        si = tl.min(tl.min(tl.where(hit, ii, SPP), axis=1), axis=0)
+        sj = tl.min(tl.min(tl.where(hit & (ii == si), jj, SPP), axis=1), axis=0)
+        sh = hi * SPP + si
+        sl = lo * SPP + sj
+        ok = active & (hi != lo) & (best < mx)
+        eh = tl.sum(tl.where(sp == sh, cur, 0), axis=0)
+        el = tl.sum(tl.where(sp == sl, cur, 0), axis=0)
+        vh = tl.sum(tl.where(sp == sh, per, 0.0), axis=0)
+        vl = tl.sum(tl.where(sp == sl, per, 0.0), axis=0)
+        cur = tl.where(ok & (sp == sh), el, tl.where(ok & (sp == sl), eh, cur))
+        per = tl.where(ok & (sp == sh), vl, tl.where(ok & (sp == sl), vh, per))
+    tl.store(out_ptr + real, cur, mask=valid)
+    # source table in the padded space, translated to real slot indices
+    eq = orig[None, :] == cur[:, None]
+    srcp = tl.min(tl.where(eq, sp[None, :], R * SPP), axis=1)
+    srcr = (srcp // SPP) * SPR + (srcp % SPP)
+    tl.store(src_ptr + real, tl.where(cur == orig, -1, srcr), mask=valid)
+
+
+@triton.jit
+def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr,
+                    R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
+    """Full capacity-balanced LPT re-placement on the predicted load; stay-put experts keep
+    their slot, incoming ones fill freed slots. No-op below thr."""
+    slots = tl.arange(0, P)
+    ranks = tl.arange(0, R)
+    orig = tl.load(cur_ptr + slots)
+    sl = tl.load(load_ptr + orig)
+    total = tl.sum(sl, axis=0)
+    target = tl.full([P], -1, tl.int32)
+    rank_load = tl.zeros([R], tl.float32); rank_cnt = tl.zeros([R], tl.int32)
+    remaining = sl
+    for i in range(P):
+        mx = tl.max(remaining, axis=0)
+        s_sel = tl.min(tl.where(remaining == mx, slots, P), axis=0)
+        cand = tl.where(rank_cnt < SPR, rank_load, float("inf"))
+        mn = tl.min(cand, axis=0)
+        r_sel = tl.min(tl.where(cand == mn, ranks, R), axis=0)
+        target = tl.where(slots == s_sel, r_sel, target)
+        rank_load = tl.where(ranks == r_sel, rank_load + mx, rank_load)
+        rank_cnt = tl.where(ranks == r_sel, rank_cnt + 1, rank_cnt)
+        remaining = tl.where(slots == s_sel, -1.0, remaining)
+    old_rank = slots // SPR
+    stay = target == old_rank
+    new = tl.where(stay, orig, -1)
+    for r in range(R):
+        free_mask = (old_rank == r) & (~stay)
+        in_mask = (target == r) & (~stay)
+        free_rank = tl.cumsum(free_mask.to(tl.int32), axis=0) - 1
+        in_rank = tl.cumsum(in_mask.to(tl.int32), axis=0) - 1
+        for j in range(SPR):
+            dst_slot = tl.min(tl.where(free_mask & (free_rank == j), slots, P), axis=0)
+            src_slot = tl.min(tl.where(in_mask & (in_rank == j), slots, P), axis=0)
+            ok = (dst_slot < P) & (src_slot < P)
+            src_log = tl.sum(tl.where(slots == src_slot, orig, 0), axis=0)
+            new = tl.where(ok & (slots == dst_slot), src_log, new)
+    cur = tl.where(total >= thr, new, orig)
+    tl.store(out_ptr + slots, cur)
+    tl.store(src_ptr + slots, _src_table(orig, cur, slots, P))
+
+
+# ------------------------------------------------------------------ copy kernels ---------
+@triton.jit
+def pull_kernel(src_ptr, view_ptr, stage_ptr, rank_stride4, off4, row4, my_rank,
+                SPR: tl.constexpr, BLOCK: tl.constexpr):
+    """Program (m, c): local slot m, chunk c. If src[my_rank*SPR+m] >= 0, copy that expert's
+    row (int32 units) from the owning peer's segment of the symmetric view into staging[m]."""
+    m = tl.program_id(0); c = tl.program_id(1)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    if s >= 0:
+        src_rank = s // SPR; src_local = s % SPR
+        base = src_rank.to(tl.int64) * rank_stride4 + off4 + src_local.to(tl.int64) * row4
+        idx = c * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < row4
+        v = tl.load(view_ptr + base + idx, mask=mask)
+        tl.store(stage_ptr + m.to(tl.int64) * row4 + idx, v, mask=mask)
+
+
+@triton.jit
+def apply_kernel(src_ptr, stage_ptr, w_ptr, row4, my_rank, SPR: tl.constexpr, BLOCK: tl.constexpr):
+    m = tl.program_id(0); c = tl.program_id(1)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    if s >= 0:
+        idx = c * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < row4
+        v = tl.load(stage_ptr + m.to(tl.int64) * row4 + idx, mask=mask)
+        tl.store(w_ptr + m.to(tl.int64) * row4 + idx, v, mask=mask)
+
+
+@triton.jit
+def pull_all_kernel(src_ptr, view_ptr, stage_ptrs, off4_ptr, row4_ptr, rank_stride4, my_rank,
+                    SPR: tl.constexpr, BLOCK: tl.constexpr):
+    """One launch per layer: program (j, m, c) = tensor j, local slot m, chunk c. stage_ptrs[j]
+    is the int64 address of staging tensor j; off4/row4 per tensor (int32 units)."""
+    j = tl.program_id(0); m = tl.program_id(1); c = tl.program_id(2)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    row4 = tl.load(row4_ptr + j)
+    idx = c * BLOCK + tl.arange(0, BLOCK)
+    mask = (idx < row4) & (s >= 0)
+    src_rank = tl.maximum(s, 0) // SPR; src_local = tl.maximum(s, 0) % SPR
+    base = src_rank.to(tl.int64) * rank_stride4 + tl.load(off4_ptr + j) + src_local.to(tl.int64) * row4
+    v = tl.load(view_ptr + base + idx, mask=mask, other=0)
+    sp = tl.load(stage_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
+    tl.store(sp + m.to(tl.int64) * row4 + idx, v, mask=mask)
+
+
+@triton.jit
+def apply_all_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank, SPR: tl.constexpr, BLOCK: tl.constexpr):
+    j = tl.program_id(0); m = tl.program_id(1); c = tl.program_id(2)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    row4 = tl.load(row4_ptr + j)
+    idx = c * BLOCK + tl.arange(0, BLOCK)
+    mask = (idx < row4) & (s >= 0)
+    sp = tl.load(stage_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
+    wp = tl.load(w_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
+    v = tl.load(sp + m.to(tl.int64) * row4 + idx, mask=mask, other=0)
+    tl.store(wp + m.to(tl.int64) * row4 + idx, v, mask=mask)
+
+
+@triton.jit
+def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
+                      SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr):
+    """Fused per-layer map flip with replicas: p2l[:] = row; l2p[e, 0..cnt[e]) = the slots holding e
+    (any order; the router splits tokens across them by a token-index hash), the rest -1; cnt[e].
+    Slots are iterated in a padded space of R x SPP (SPP = next power of two >= SPR); pad entries are
+    masked out and never stored."""
+    sp = tl.arange(0, R * SPP)
+    j = sp % SPP
+    valid = j < SPR
+    real = (sp // SPP) * SPR + j
+    experts = tl.arange(0, E)
+    ks = tl.arange(0, MAXR_POW2)
+    row = tl.load(row_ptr + real, mask=valid, other=-1)
+    tl.store(p2l_ptr + real, row, mask=valid)
+    eq = row[None, :] == experts[:, None]                          # [E, R*SPP]; pads (-1) never match
+    eqi = eq.to(tl.int32)
+    cnt = tl.sum(eqi, axis=1)                                      # [E]
+    pos = tl.cumsum(eqi, axis=1) - 1                               # replica index within its expert
+    base = experts.to(tl.int64)[:, None] * L2P_STRIDE
+    tl.store(l2p_ptr + base + ks[None, :], tl.full([E, MAXR_POW2], -1, tl.int32),
+             mask=(ks[None, :] < L2P_STRIDE) & (ks[None, :] >= cnt[:, None]))
+    tl.store(l2p_ptr + base + pos, real[None, :] + tl.zeros([E, R * SPP], tl.int32), mask=eq)
     tl.store(cnt_ptr + experts, cnt)
 
 
@@ -338,6 +558,9 @@ class GpuMover:
         self.maxr_pow2 = 1
         while self.maxr_pow2 < self.P - self.E + 1:
             self.maxr_pow2 *= 2
+        self.spr_pow2 = 1
+        while self.spr_pow2 < self.spr:
+            self.spr_pow2 *= 2
         if self.RR > 0:
             # the replication planner needs the canonical layout: every expert has exactly one home
             # among the first SPR-RR slots of each rank (VLLM_PROACTIVE_REDUNDANT_LAYOUT=1 at model build)
@@ -439,7 +662,7 @@ class GpuMover:
         cur = self.model_state.physical_to_logical_map[t]
         out, src = self.new_map[t], self.src[t]
         if self.policy == "replicate" and self.RR > 0:
-            replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, RR=self.RR, R=self.world, P=self.P, SPR=self.spr, E=self.E)
+            replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
         elif self.policy == "lpt":
             lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, R=self.world, P=self.P, SPR=self.spr)
         elif self.policy in ("bestpair", "replicate"):
@@ -492,7 +715,7 @@ class GpuMover:
             ms = self.model_state
             l2p = ms.logical_to_physical_map[t]
             map_update_kernel[(1,)](self.new_map[t], ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
-                                    l2p.stride(0), P=self.P, E=self.E, MAXR_POW2=self.maxr_pow2)
+                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2)
         else:
             for j, b in enumerate(self.bases[t]):
                 row4 = self.row_bytes[j] // 4
