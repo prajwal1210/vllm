@@ -70,6 +70,7 @@ def _rank_path(path: str, rank: int) -> str:
 _ROUTE_PATH = os.environ.get("VLLM_RECORD_ROUTES", "")
 _FULL_LOAD_PATH = os.environ.get("VLLM_DUMP_FULL_LOAD", "")
 _route_rows: dict = {"counts": [], "pass_id": [], "layer_idx": [], "num_tokens": []}
+_route_last = [-1]
 _route_pass: dict[int, int] = {}
 _full_load_acc: dict[int, np.ndarray] = {}
 _route_registered = False
@@ -156,10 +157,12 @@ def record_routes(router, topk_ids: torch.Tensor) -> None:
         _route_rows["pass_id"].append(pid)
         _route_rows["layer_idx"].append(layer)
         _route_rows["num_tokens"].append(n_tok)
-    # periodic flush: atexit is unreliable (workers get hard-killed)
+    # flush at every pass boundary (layer index wraps) and every 64 rows: atexit is unreliable
+    # (workers get hard-killed), and a whole pass must never be lost
     n = len(_route_rows["counts"]) if _ROUTE_PATH else sum(_route_pass.values())
-    if n and n % 64 == 0:
+    if (n and n % 64 == 0) or layer < _route_last[0]:
         _dump_routes()
+    _route_last[0] = layer
 
 
 # ---- per-rank expert-load + kernel-time rows (physical ids) ------------------
@@ -173,6 +176,7 @@ _log_ev0 = None
 _log_ev1 = None
 _log_count = 0
 _log_registered = False
+_log_last = [-1]
 
 
 def _dump_expert_log() -> None:
@@ -238,9 +242,11 @@ def expert_log_end(ctx) -> None:
         R[k].append(ctx[k])
     R["kernel_ms"].append(float(kern_ms) if kern_ms is not None else float("nan"))
     R["apply_ms"].append(apply_ms)
-    # periodic flush: workers are torn down by signal at shutdown, atexit may never run
-    if len(R["pass"]) % 256 == 0:
+    # flush at pass boundaries (layer index wraps) and every 256 rows: workers are torn down by
+    # signal at shutdown, atexit may never run, and a whole pass must never be lost
+    if len(R["pass"]) % 256 == 0 or layer < _log_last[0]:
         _dump_expert_log()
+    _log_last[0] = layer
     _log_count += 1
     if _log_count % 500 == 0:
         _dump_expert_log()

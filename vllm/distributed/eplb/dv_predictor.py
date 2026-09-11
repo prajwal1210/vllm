@@ -416,11 +416,12 @@ class DefaultVectorHarness:
             # hop-k pure residual: one GEMM against the TARGET's folded router
             # (M keyed by target-1). The W@dvM term is a hop-1 construct;
             # chained multi-hop lives in record mode only (needs real vectors).
-            lg = h_resid @ self._ensure_M(target - 1, h_resid)
-            lg = self._apply_bias(target - 1, lg, h_resid)
-            _, ids = _route_topk(lg, self.top_k, renormalize=False)
-            self._store_load(target, ids)
-            self._stash_host(target)
+            with torch.profiler.record_function(f"moeinf/predict L{layer_idx}"):
+                lg = h_resid @ self._ensure_M(target - 1, h_resid)
+                lg = self._apply_bias(target - 1, lg, h_resid)
+                _, ids = _route_topk(lg, self.top_k, renormalize=False)
+                self._store_load(target, ids)
+                self._stash_host(target)
 
     def _skip_small_pass(self, local_tokens: int) -> bool:
         thr = getattr(self, "_pass_threshold", None)
