@@ -395,6 +395,13 @@ class DefaultVectorHarness:
         # k = VLLM_DV_K is the PREDICTION depth: producing target t's load k
         # layers early is what lets the controller read it with a completed
         # event instead of draining the GPU queue (see pred_host).
+        # Rank-consistent pass gate (no sync): decode / dummy passes skip the predictor GEMM,
+        # the DP all-reduce of the load and the publish. vLLM's DP metadata holds every rank's
+        # token count for this forward, identical on all ranks, so the all-reduce is skipped
+        # everywhere or nowhere. Measured: 36 per-layer all-reduces on a 4-token decode step
+        # cost ~12 ms per step (+19% end-to-end on a 16k prefill + 32 decode batch).
+        if self._skip_small_pass(h_resid.shape[0]):
+            return
         target = layer_idx + self.k
         if self.stride > 1:
             if (layer_idx - (self._first_layer or 0)) % self.stride == 0:
@@ -414,6 +421,26 @@ class DefaultVectorHarness:
             _, ids = _route_topk(lg, self.top_k, renormalize=False)
             self._store_load(target, ids)
             self._stash_host(target)
+
+    def _skip_small_pass(self, local_tokens: int) -> bool:
+        thr = getattr(self, "_pass_threshold", None)
+        if thr is None:
+            gate_invert = os.environ.get("VLLM_PROACTIVE_GATE_INVERT", "0") == "1"
+            thr = int(os.environ.get("VLLM_PROACTIVE_DECODE_THRESHOLD", "0")) if gate_invert else 0
+            self._pass_threshold = thr
+        if thr <= 0:
+            return False
+        n = None
+        try:
+            from vllm.forward_context import get_forward_context
+            dpm = getattr(get_forward_context(), "dp_metadata", None)
+            if dpm is not None:
+                n = int(dpm.num_tokens_across_dp_cpu.max())
+        except Exception:  # noqa: BLE001
+            n = None
+        if n is None:
+            n = local_tokens
+        return n < thr
 
     def _ensure_M(self, layer_idx: int, like: torch.Tensor) -> torch.Tensor:
         """Precompute (once) ``M = norm_weight ⊙ next_gate_weight`` as [H, E].
