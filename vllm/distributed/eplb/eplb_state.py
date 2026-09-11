@@ -1013,10 +1013,11 @@ class EplbState:
             # trigger. A real (non-dummy, non-profile) step having run means the
             # next forward's hooks may safely move weights. whole_pass rearranges
             # all layers between passes.
-            if (
-                self.proactive_mode in ("per_layer_sync", "per_layer_overlap", "gpu")
-                and not is_dummy
-            ):
+            # Activation must be identical on every DP rank: under serving the first real requests land
+            # on one rank while the others run dummy forwards, and a rank that activates alone issues
+            # pulls + barriers that nobody else enters (deadlock, seen at EP16 serving). The per-layer
+            # gate is DP-consistent (DP-wide token count), so activation itself can be unconditional.
+            if self.proactive_mode in ("per_layer_sync", "per_layer_overlap", "gpu"):
                 self.proactive_active = True
             if (
                 self.proactive_mode == "whole_pass"
