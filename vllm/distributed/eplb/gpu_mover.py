@@ -351,8 +351,7 @@ class GpuMover:
         if self.dump_path and self._cur_any:
             self._dump_pass.append((pass_id, self._cur_old.clone(), self._cur_new.clone(), self._cur_chg.clone(), self._cur_pred.clone(), self._cur_map.clone()))
             self._cur_old.zero_(); self._cur_new.zero_(); self._cur_chg.zero_(); self._cur_pred.zero_(); self._cur_map.zero_(); self._cur_any = False
-            if len(self._dump_pass) % 8 == 0:
-                self.dump()
+            self.dump()   # every pass: workers are hard-killed at teardown, atexit may never run
         if not self.stats or self.st_n == 0:
             return
         n = self.st_n
@@ -367,11 +366,12 @@ class GpuMover:
         d = os.path.dirname(self.dump_path)
         if d:
             os.makedirs(d, exist_ok=True)
-        ps = self._dump_pass
-        _np.savez(self.dump_path, pass_id=_np.array([p[0] for p in ps]),
+        ps = self._dump_pass; tmp = self.dump_path + ".tmp.npz"
+        _np.savez(tmp, pass_id=_np.array([p[0] for p in ps]),
                   pred_strag_old=torch.stack([p[1] for p in ps]).cpu().numpy(), pred_strag_new=torch.stack([p[2] for p in ps]).cpu().numpy(),
                   changed=torch.stack([p[3] for p in ps]).cpu().numpy(), pred_load=torch.stack([p[4] for p in ps]).cpu().numpy(),
                   new_map=torch.stack([p[5] for p in ps]).cpu().numpy())
+        os.replace(tmp, self.dump_path)
 
     def flush(self, update_maps) -> None:
         for t in range(self.L):

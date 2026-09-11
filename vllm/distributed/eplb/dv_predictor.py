@@ -116,6 +116,12 @@ if _HAS_TRITON:
 
 # OFFLINE-tuned configs (experiments/dv_autotune_offline.py, A100; regenerate per
 # GPU). Plain bucket lookup -> shape-adaptive, NO @triton.autotune runtime re-tune.
+def _savez_atomic(path: str, **arrays) -> None:
+    """Write <path>.tmp.npz then rename: a worker killed mid-write never leaves a corrupt npz."""
+    np.savez(path + ".tmp.npz", **arrays)
+    os.replace(path + ".tmp.npz", path)
+
+
 def _topk_cfg(n: int) -> tuple[int, int]:
     """(BLOCK_M, num_warps) for an n-row top-k (good cluster is ~flat; avoids the
     bad corners)."""
@@ -766,7 +772,7 @@ class DefaultVectorHarness:
         if not self.dump_path or not self._rec_recall:
             return
         os.makedirs(os.path.dirname(self.dump_path) or ".", exist_ok=True)
-        np.savez(
+        _savez_atomic(
             self.dump_path,
             pass_id=np.asarray(self._rec_pass, dtype=np.int64),
             layer=np.asarray(self._rec_layer, dtype=np.int64),

@@ -66,6 +66,13 @@ def _rank_path(path: str, rank: int) -> str:
     return (path[:-4] if path.endswith(".npz") else path) + f"_r{rank}.npz"
 
 
+def _savez_atomic(path: str, **arrays) -> None:
+    """Write <path>.tmp then rename: a worker killed mid-write never leaves a corrupt npz."""
+    tmp = path + ".tmp.npz"
+    np.savez(tmp, **arrays)
+    os.replace(tmp, path)
+
+
 # ---- route trace + full load (logical ids, GLOBAL over the EP group, written by rank 0) --
 _ROUTE_PATH = os.environ.get("VLLM_RECORD_ROUTES", "")
 _FULL_LOAD_PATH = os.environ.get("VLLM_DUMP_FULL_LOAD", "")
@@ -81,7 +88,7 @@ def _dump_routes() -> None:
         d = os.path.dirname(_ROUTE_PATH)
         if d:
             os.makedirs(d, exist_ok=True)
-        np.savez(
+        _savez_atomic(
             _ROUTE_PATH,
             counts=np.stack(_route_rows["counts"]).astype(np.int64),
             pass_id=np.array(_route_rows["pass_id"], dtype=np.int64),
@@ -96,7 +103,7 @@ def _dump_routes() -> None:
         if d:
             os.makedirs(d, exist_ok=True)
         layers = sorted(_full_load_acc)
-        np.savez(
+        _savez_atomic(
             _FULL_LOAD_PATH,
             load=np.stack([_full_load_acc[L] for L in layers]).astype(np.int64),
             layers=np.array(layers),
@@ -186,10 +193,7 @@ def _dump_expert_log() -> None:
     if d:
         os.makedirs(d, exist_ok=True)
     rank, _ = _ep_rw()
-    np.savez(
-        _rank_path(_EXPERT_LOG_PATH, rank),
-        **{k: np.array(v) for k, v in _expert_log_rows.items()},
-    )
+    _savez_atomic(_rank_path(_EXPERT_LOG_PATH, rank), **{k: np.array(v) for k, v in _expert_log_rows.items()})
 
 
 def expert_log_begin(router, topk_ids: torch.Tensor):
