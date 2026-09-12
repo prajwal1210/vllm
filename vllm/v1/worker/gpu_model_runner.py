@@ -283,7 +283,9 @@ def _fw_dump():
         _r = 0
     _p = (_fw_path[:-4] if _fw_path.endswith(".npz") else _fw_path) + f"_r{_r}.npz"
     _a = _np.array(_fw_acc)
-    _np.savez(_p, num_tokens=_a[:, 0].astype(_np.int64), forward_ms=_a[:, 1])
+    _tmp = f"{_p}.tmp{_os_fw.getpid()}.npz"   # atomic: servers are killed by signal, atexit may never run
+    _np.savez(_tmp, num_tokens=_a[:, 0].astype(_np.int64), forward_ms=_a[:, 1])
+    _os_fw.replace(_tmp, _p)
 
 
 def moeinf_pop_forward_times(*args) -> list:
@@ -3975,6 +3977,9 @@ class GPUModelRunner(
             _fw_ev1.record()
             _fw_ev1.synchronize()
             _fw_acc.append((_nt, _fw_ev0.elapsed_time(_fw_ev1)))
+            _fw_n += 1
+            if _fw_n % 128 == 0:
+                _fw_dump()
             _fw_n += 1
             if _fw_n % 100 == 0:
                 _fw_dump()
