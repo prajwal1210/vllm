@@ -439,24 +439,19 @@ class DefaultVectorHarness:
             logger.warning("DV predictor warm-up skipped: %r", ex)
 
     def _skip_small_pass(self, local_tokens: int) -> bool:
+        """Pass gate, decided once per forward (first layer) and cached: identical on every DP rank."""
         thr = getattr(self, "_pass_threshold", None)
         if thr is None:
             gate_invert = os.environ.get("VLLM_PROACTIVE_GATE_INVERT", "0") == "1"
             thr = int(os.environ.get("VLLM_PROACTIVE_DECODE_THRESHOLD", "0")) if gate_invert else 0
             self._pass_threshold = thr
+            self._gate_pass = None
         if thr <= 0:
             return False
-        n = None
-        try:
-            from vllm.forward_context import get_forward_context
-            dpm = getattr(get_forward_context(), "dp_metadata", None)
-            if dpm is not None:
-                n = int(dpm.num_tokens_across_dp_cpu.max())
-        except Exception:  # noqa: BLE001
-            n = None
-        if n is None:
-            n = local_tokens
-        return n < thr
+        if self._gate_pass != self._pass:
+            n = dp_gate_tokens(local_tokens)
+            self._gate_pass, self._gate_skip = self._pass, (n is not None and n < thr)
+        return self._gate_skip
 
     def _ensure_M(self, layer_idx: int, like: torch.Tensor) -> torch.Tensor:
         """Precompute (once) ``M = norm_weight ⊙ next_gate_weight`` as [H, E].
@@ -696,6 +691,12 @@ class DefaultVectorHarness:
         # the EP group so every rank's pinned prediction (and hence placement)
         # is identical. Collective: every rank runs step() for every layer, so
         # all ranks reach it in lock-step. No-op cost for pure-TP (equal loads).
+        pub = getattr(self, "gpu_publish", None)
+        if pub is not None:
+            # GPU mover with fabric sync: the LOCAL load goes into symmetric memory with a flag; the planner
+            # gathers and sums all ranks' vectors when it issues the layer (no NCCL collective here)
+            pub(target, load)
+            return
         if self._dp_reduce:
             import torch.distributed as dist
 
@@ -803,6 +804,29 @@ class DefaultVectorHarness:
 
 # Module-global singleton (one engine/worker process).
 _HARNESS: DefaultVectorHarness | None = None
+
+
+_GATE_STAT = os.environ.get("VLLM_PROACTIVE_GATE_STAT", "mean")
+
+
+def dp_gate_tokens(local_tokens: int | None) -> int | None:
+    """DP-consistent token statistic for the pass gate. vLLM's DP metadata holds every rank's token count
+    for this forward (the same CPU vector on all ranks). Default "mean" = tokens per rank averaged over the
+    DP group: the controller's cost per forward is fixed while its gain scales with the total MoE work, so
+    a step where one rank prefills and the rest decode (mean small, max large) is skipped along with pure
+    decode steps. VLLM_PROACTIVE_GATE_STAT=max restores the any-rank-prefilling rule. Without DP metadata
+    the local count is returned."""
+    try:
+        from vllm.forward_context import get_forward_context
+        dpm = getattr(get_forward_context(), "dp_metadata", None)
+        if dpm is not None:
+            tok = dpm.num_tokens_across_dp_cpu
+            if _GATE_STAT == "max":
+                return int(tok.max())
+            return int(tok.sum()) // max(1, int(tok.numel()))
+    except Exception:  # noqa: BLE001
+        pass
+    return local_tokens
 
 
 def get_dv_harness() -> DefaultVectorHarness | None:

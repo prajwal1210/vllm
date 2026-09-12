@@ -6,7 +6,8 @@ No CPU in the loop: per layer the launch thread enqueues the same fixed kernels.
   planner kernel (Triton)     -> new placement + per-slot source table, on GPU
   pull kernels (side stream)  -> read incoming experts straight out of the owning peer's
                                  weights (fabric-mapped memory, NVLink) into staging
-  barrier (NCCL all-reduce on the side stream) -> every rank's pulls are done before anyone
+  barrier (fabric-memory flags, default; or an NCCL all-reduce on the side stream with
+  VLLM_PROACTIVE_GPU_SYNC=nccl) -> every rank's pulls are done before anyone
                                  overwrites a source slot
   apply kernels + map flip (compute stream, next layer's hook) -> staging -> weights
 Every rank's expert parameters are re-homed at setup into ONE symmetric fabric allocation
@@ -210,6 +211,71 @@ def apply_all_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank, SPR: tl.con
     tl.store(wp + m.to(tl.int64) * row4 + idx, v, mask=mask)
 
 
+# ------------------------------------------------------------------ fabric flags ----------
+# Cross-rank synchronization without NCCL. Per (rank, layer) int32 flags and the per-layer
+# predicted-load vectors live in the same symmetric fabric allocation as the weights: a rank
+# publishes with a release/system-scope store and peers poll with acquire/system-scope loads
+# over NVLink. A flag wait is one CTA on the waiting rank's own stream, so no collective kernel
+# ever spins on a fast rank's SMs while its all-to-all runs (the side-stream NCCL barrier did),
+# and the predictor's per-layer NCCL all-reduce of the load becomes a sum of R remote reads.
+@triton.jit(do_not_specialize=["my_rank", "seq"])
+def publish_pred_kernel(load_ptr, view_ptr, my_rank, rank_stride4, pred_off4, flag_off4, seq,
+                        E: tl.constexpr, E_POW2: tl.constexpr):
+    """Copy this rank's local predicted load (E floats) for one layer into its fabric slot, then
+    raise the layer's 'published' flag to seq."""
+    i = tl.arange(0, E_POW2)
+    m = i < E
+    v = tl.load(load_ptr + i, mask=m, other=0.0)
+    base = my_rank.to(tl.int64) * rank_stride4
+    pp = (view_ptr + base + pred_off4).to(tl.pointer_type(tl.float32), bitcast=True)
+    tl.store(pp + i, v, mask=m)
+    tl.debug_barrier()
+    tl.atomic_xchg(view_ptr + base + flag_off4, seq, sem="release", scope="sys")
+
+
+@triton.jit(do_not_specialize=["seq"])
+def gather_pred_kernel(view_ptr, rank_stride4, pred_off4, flag_off4, seq, out_ptr, err_ptr,
+                       R: tl.constexpr, E: tl.constexpr, E_POW2: tl.constexpr, MAX_SPIN: tl.constexpr):
+    """Wait until every rank has published this layer's prediction for pass seq, then sum the R
+    vectors into out: the global predicted load, identical on every rank."""
+    i = tl.arange(0, E_POW2)
+    m = i < E
+    acc = tl.zeros([E_POW2], dtype=tl.float32)
+    for q in range(R):
+        base = q.to(tl.int64) * rank_stride4
+        fp = view_ptr + base + flag_off4
+        f = tl.atomic_add(fp, 0, sem="acquire", scope="sys")
+        n = f * 0
+        while (f != seq) & (n < MAX_SPIN):
+            f = tl.atomic_add(fp, 0, sem="acquire", scope="sys")
+            n += 1
+        if n >= MAX_SPIN:
+            tl.atomic_add(err_ptr, 1)
+        tl.debug_barrier()
+        pp = (view_ptr + base + pred_off4).to(tl.pointer_type(tl.float32), bitcast=True)
+        acc += tl.load(pp + i, mask=m, other=0.0, volatile=True)
+    tl.store(out_ptr + i, acc, mask=m)
+
+
+@triton.jit(do_not_specialize=["my_rank", "seq"])
+def set_flag_kernel(view_ptr, my_rank, rank_stride4, flag_off4, seq):
+    tl.atomic_xchg(view_ptr + my_rank.to(tl.int64) * rank_stride4 + flag_off4, seq, sem="release", scope="sys")
+
+
+@triton.jit(do_not_specialize=["seq"])
+def wait_flags_kernel(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R: tl.constexpr, MAX_SPIN: tl.constexpr):
+    """Spin until every rank's flag for this layer reads seq (all ranks' pulls of the layer are done)."""
+    for q in range(R):
+        fp = view_ptr + q.to(tl.int64) * rank_stride4 + flag_off4
+        f = tl.atomic_add(fp, 0, sem="acquire", scope="sys")
+        n = f * 0
+        while (f != seq) & (n < MAX_SPIN):
+            f = tl.atomic_add(fp, 0, sem="acquire", scope="sys")
+            n += 1
+        if n >= MAX_SPIN:
+            tl.atomic_add(err_ptr, 1)
+
+
 @triton.jit
 def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
                       SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr):
@@ -329,8 +395,10 @@ def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.conste
 class GpuMover:
     BLOCK = 4096
 
+    MAX_SPIN = 1 << 28     # flag polls before a wait gives up and counts an error (minutes; a hang detector)
+
     def __init__(self, model, model_state, move_stream, move_group, nbuf: int, device,
-                 policy: str, swaps: int, thr_activations: float):
+                 policy: str, swaps: int, thr_activations: float, seq_fn=None):
         import torch.distributed as dist
         from flashinfer.comm.mapping import Mapping
         from flashinfer.comm.mnnvl import MnnvlConfig, MnnvlMemory
@@ -354,6 +422,16 @@ class GpuMover:
         self.spr_pow2 = 1
         while self.spr_pow2 < self.spr:
             self.spr_pow2 *= 2
+        self.e_pow2 = 1
+        while self.e_pow2 < self.E:
+            self.e_pow2 *= 2
+        # cross-rank sync: "fabric" (flags + predicted-load exchange in symmetric memory, no NCCL in the
+        # per-layer path) or "nccl" (side-stream all-reduce barrier; the load arrives pre-reduced)
+        self.sync = os.environ.get("VLLM_PROACTIVE_GPU_SYNC", "fabric")
+        assert self.sync in ("fabric", "nccl"), self.sync
+        # pass sequence number for the flags: the predictor's pass counter (+2: warm-up uses 1, flags start
+        # at 0). The predictor steps before this layer's pre-hook, so publish and issue agree within a pass.
+        self.seq_fn = seq_fn if seq_fn is not None else (lambda: 1)
         if self.RR > 0:
             # the replication planner needs the canonical layout: every expert has exactly one home
             # among the first SPR-RR slots of each rank (VLLM_PROACTIVE_REDUNDANT_LAYOUT=1 at model build)
@@ -380,7 +458,11 @@ class GpuMover:
         for n in nb:
             per_layer = _align(per_layer, 4096); self.off_j.append(per_layer); per_layer += n
         self.layer_bytes = _align(per_layer, 4096)
-        total = _align(self.layer_bytes * self.L, 2 << 20)
+        # control region after the weights: [L, E_POW2] float32 predicted loads, then [L] published
+        # flags and [L] pulled flags (int32)
+        self.ctl_off = _align(self.layer_bytes * self.L, 4096)
+        ctl_bytes = _align(self.L * self.e_pow2 * 4 + 2 * self.L * 4, 4096)
+        total = _align(self.ctl_off + ctl_bytes, 2 << 20)
         # ---- one symmetric fabric allocation per rank, same construction as the a2a
         gpn = int(os.environ.get("SLURM_NTASKS_PER_NODE", "4") or 4)
         mapping = Mapping(self.world, self.rank, gpn, tp_size=self.world)
@@ -405,6 +487,15 @@ class GpuMover:
                     assert torch.equal(seg, b.data.reshape(-1).view(torch.uint8)), f"re-home mismatch layer {Li} tensor {j}"
                 b.data = new
             model.expert_weights[Li] = list(model.moe_layers[Li].get_expert_weights())
+        self.view8[self.rank, self.ctl_off:self.ctl_off + ctl_bytes].zero_()
+        self.pred_off4 = [(self.ctl_off + t * self.e_pow2 * 4) // 4 for t in range(self.L)]
+        fl = (self.ctl_off + self.L * self.e_pow2 * 4) // 4
+        self.pflag_off4 = [fl + t for t in range(self.L)]
+        self.dflag_off4 = [fl + self.L + t for t in range(self.L)]
+        self.load_glob = torch.zeros(self.L, self.E, device=device)           # gathered global load per layer
+        self.err = torch.zeros(1, dtype=torch.int32, device=device)          # flag waits that hit MAX_SPIN
+        self.issued_seq = [0] * self.L
+        self._err_check = 0
         torch.cuda.synchronize()
         # ---- staging (nbuf sets), tables, events, barrier flag
         self.nbuf = max(2, int(nbuf))
@@ -439,8 +530,8 @@ class GpuMover:
         self._cur_map = torch.zeros(self.L, self.P, dtype=torch.int32, device=device)  # planned map (physical -> logical) per layer
         self._cur_any = False
         logger.info("GPU mover: %d layers x %d tensors re-homed into %.1f GB fabric memory per rank "
-                    "(row bytes %s), policy=%s swaps=%d gate=%.0f activations, staging x%d",
-                    self.L, len(nb), total / 2**30, self.row_bytes, policy, self.swaps, self.thr, self.nbuf)
+                    "(row bytes %s), policy=%s swaps=%d gate=%.0f activations, staging x%d, sync=%s",
+                    self.L, len(nb), total / 2**30, self.row_bytes, policy, self.swaps, self.thr, self.nbuf, self.sync)
         self.warmup()
 
     def warmup(self) -> None:
@@ -462,6 +553,18 @@ class GpuMover:
             swap_plan_kernel[(1,)](zero, cur, out, src, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         src.fill_(-1); out.copy_(cur)                       # thr=1 > total 0 -> no-op plan; make it explicit
         st = self.stage[0]
+        if self.sync == "fabric":
+            # every rank publishes a zero prediction and a pulled flag for layer 0 with seq 1, then waits for
+            # all peers: compiles the four flag kernels and proves the release/acquire path over the fabric
+            self.publish(t, zero, seq=1)
+            gather_pred_kernel[(1,)](self.view32, self.rank_stride4, self.pred_off4[t], self.pflag_off4[t], 1,
+                                     self.load_glob[t], self.err, R=self.world, E=self.E, E_POW2=self.e_pow2, MAX_SPIN=self.MAX_SPIN)
+            set_flag_kernel[(1,)](self.view32, self.rank, self.rank_stride4, self.dflag_off4[t], 1)
+            wait_flags_kernel[(1,)](self.view32, self.rank_stride4, self.dflag_off4[t], 1, self.err, R=self.world, MAX_SPIN=self.MAX_SPIN)
+            torch.cuda.synchronize()
+            assert float(self.load_glob[t].abs().sum()) == 0.0, "fabric gather of zero predictions is non-zero"
+            if int(self.err) != 0:
+                logger.warning("GPU mover warm-up: %d flag waits timed out", int(self.err)); self.err.zero_()
         if self.fused:
             pull_all_kernel[(len(st), self.spr, self.max_chunks)](
                 src, self.view32, self.stage_ptrs[0], self.off4_t[t], self.row4_t, self.rank_stride4, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
@@ -480,11 +583,26 @@ class GpuMover:
         return (load_gpu[idx] / reps[idx]).view(self.world, self.spr).sum(1)
 
     # ---------------------------------------------------------------- per-layer API ------
+    def publish(self, t: int, load: torch.Tensor, seq: int | None = None) -> None:
+        """Compute stream: write this rank's LOCAL predicted load for layer t into its fabric slot and raise
+        the layer's published flag. Called by the predictor in place of the per-layer NCCL all-reduce."""
+        if load.dtype != torch.float32 or not load.is_contiguous():
+            load = load.float().contiguous()
+        publish_pred_kernel[(1,)](load, self.view32, self.rank, self.rank_stride4, self.pred_off4[t], self.pflag_off4[t],
+                                  self.seq_fn() if seq is None else seq, E=self.E, E_POW2=self.e_pow2)
+
     def issue(self, t: int, load_gpu: torch.Tensor) -> None:
-        """Plan layer t on the GPU from the (global) predicted load and pull its incoming
-        experts on the side stream; nothing here touches the host."""
+        """Plan layer t on the GPU from the global predicted load and pull its incoming
+        experts on the side stream; nothing here touches the host. With fabric sync the global
+        load is gathered here (waits for every rank's published flag, sums R vectors); with nccl
+        sync load_gpu arrives already all-reduced by the predictor."""
         cur = self.model_state.physical_to_logical_map[t]
         out, src = self.new_map[t], self.src[t]
+        seq = self.seq_fn()
+        if self.sync == "fabric":
+            gather_pred_kernel[(1,)](self.view32, self.rank_stride4, self.pred_off4[t], self.pflag_off4[t], seq,
+                                     self.load_glob[t], self.err, R=self.world, E=self.E, E_POW2=self.e_pow2, MAX_SPIN=self.MAX_SPIN)
+            load_gpu = self.load_glob[t]
         if self.policy == "replicate" and self.RR > 0:
             replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
         elif self.policy == "lpt":
@@ -522,9 +640,13 @@ class GpuMover:
                     grid = (self.spr, triton.cdiv(row4, self.BLOCK))
                     pull_kernel[grid](src, self.view32, sbuf.reshape(-1).view(torch.int32), self.rank_stride4, off4, row4,
                                       self.rank, SPR=self.spr, BLOCK=self.BLOCK)
-            self.dist.all_reduce(self.flag, group=self.group)      # all pulls done everywhere
+            if self.sync == "fabric":
+                set_flag_kernel[(1,)](self.view32, self.rank, self.rank_stride4, self.dflag_off4[t], seq)   # my pulls of t are done
+            else:
+                self.dist.all_reduce(self.flag, group=self.group)      # all pulls done everywhere
             self.done[t].record(self.stream)
         self.issued[t] = True
+        self.issued_seq[t] = seq
 
     def apply(self, t: int, update_maps) -> None:
         """At layer t's hook: wait for the pulls, write staging into the weights where the
@@ -532,6 +654,10 @@ class GpuMover:
         if not self.issued[t]:
             return
         torch.cuda.current_stream().wait_event(self.done[t])
+        if self.sync == "fabric":
+            # every rank has pulled layer t (nobody still reads my old rows) before I overwrite them
+            wait_flags_kernel[(1,)](self.view32, self.rank_stride4, self.dflag_off4[t], self.issued_seq[t], self.err,
+                                    R=self.world, MAX_SPIN=self.MAX_SPIN)
         st = self.stage[t % self.nbuf]; src = self.src[t]
         if self.fused:
             apply_all_kernel[(len(st), self.spr, self.max_chunks)](
@@ -575,6 +701,11 @@ class GpuMover:
     def report(self, pass_id: int) -> None:
         """One sync per forward (pass boundary): log the GPU-side stats and reset."""
         self.verify_replicas(pass_id)
+        self._err_check += 1
+        if self.sync == "fabric" and self._err_check % 16 == 0 and int(self.err) != 0:
+            logger.error("GPU mover: %d fabric flag waits timed out (MAX_SPIN) up to fwd %d -- plans may have diverged",
+                         int(self.err), pass_id)
+            self.err.zero_()
         if self.dump_path and self._cur_any:
             self._dump_pass.append((pass_id, self._cur_old.clone(), self._cur_new.clone(), self._cur_chg.clone(), self._cur_pred.clone(), self._cur_map.clone()))
             self._cur_old.zero_(); self._cur_new.zero_(); self._cur_chg.zero_(); self._cur_pred.zero_(); self._cur_map.zero_(); self._cur_any = False

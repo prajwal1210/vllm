@@ -827,14 +827,18 @@ class EplbState:
                 from vllm.distributed.eplb.gpu_mover import GpuMover
                 _h = getattr(self.predictor, "harness", None)
                 _k = getattr(_h, "top_k", 1) or 1
+                assert _h is not None, "VLLM_PROACTIVE_MODE=gpu needs the DV harness (VLLM_DV_PREDICT=1)"
                 self._gpu = GpuMover(
                     model, model_state, self._move_stream, self._move_group,
                     int(os.environ.get("VLLM_PROACTIVE_NBUF", "2")), self.device,
                     os.environ.get("VLLM_PROACTIVE_GPU_POLICY", "swap"),
                     int(os.environ.get("VLLM_PROACTIVE_GPU_SWAPS", "8")),
                     float(self._decode_threshold * _k) if self._gate_invert else 0.0,
+                    seq_fn=lambda: _h._pass + 2,
                 )
-                if _h is not None and hasattr(_h, "warmup"):
+                if self._gpu.sync == "fabric":
+                    _h.gpu_publish = self._gpu.publish     # predictor publishes its local load instead of all-reducing
+                if hasattr(_h, "warmup"):
                     _h.warmup(self.device)
 
     def prepare_forward(
@@ -1465,28 +1469,24 @@ class EplbState:
         if layer_idx == 0:
             g.report(self.pass_counter)
             g.flush(upd)
-        # Rank-consistent CPU gate: vLLM's DP metadata holds every rank's token count for this
-        # forward (same vector on all ranks, on the CPU), so decode / dummy passes skip the whole
-        # controller step -- no planner, pulls, barrier or apply launches -- without any sync and
-        # with every rank deciding identically (the side-stream barrier needs that).
+        # Rank-consistent CPU gate, decided ONCE per forward at layer 0 and cached: vLLM's DP metadata
+        # holds every rank's token count for this forward (same vector on all ranks), so decode, dummy
+        # and mixed (one rank prefilling) passes skip the whole controller step -- no planner, pulls,
+        # flags or apply launches -- with every rank deciding identically (the barrier needs that).
+        # Statistic: DP-wide mean tokens per rank (VLLM_PROACTIVE_GATE_STAT, see dp_gate_tokens).
         if self._gate_invert:
-            n_glob = None
-            try:
-                from vllm.forward_context import get_forward_context
-                dpm = getattr(get_forward_context(), "dp_metadata", None)
-                if dpm is not None:
-                    n_glob = int(dpm.num_tokens_across_dp_cpu.max())
-            except Exception:  # noqa: BLE001
-                n_glob = None
-            if n_glob is None:
-                n_glob = num_tokens
-            _dbg = os.environ.get("VLLM_PROACTIVE_DEBUG", "0")
-            if _dbg == "2" or (_dbg == "1" and layer_idx in (0, 1, 2, 35)):
-                logger.info("DBG pass %d L%d: local_tokens=%s n_glob=%s dpm=%s gate=%s pending_issued=%s",
-                            self.pass_counter, layer_idx, num_tokens, n_glob, dpm is not None,
-                            "skip" if (n_glob is not None and n_glob < self._decode_threshold) else "run",
-                            [t for t in range(len(g.issued)) if g.issued[t]][:6])
-            if n_glob is not None and n_glob < self._decode_threshold:
+            if layer_idx == 0 or getattr(self, "_gpu_gate_pass", None) != self.pass_counter:
+                from vllm.distributed.eplb.dv_predictor import dp_gate_tokens
+                n_glob = dp_gate_tokens(num_tokens)
+                self._gpu_gate_pass = self.pass_counter
+                self._gpu_gate_run = not (n_glob is not None and n_glob < self._decode_threshold)
+                _dbg = os.environ.get("VLLM_PROACTIVE_DEBUG", "0")
+                if _dbg in ("1", "2"):
+                    logger.info("DBG pass %d L%d: local_tokens=%s gate_tokens=%s gate=%s pending_issued=%s",
+                                self.pass_counter, layer_idx, num_tokens, n_glob,
+                                "run" if self._gpu_gate_run else "skip",
+                                [t for t in range(len(g.issued)) if g.issued[t]][:6])
+            if not self._gpu_gate_run:
                 return
         with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):
             g.apply(layer_idx, upd)
