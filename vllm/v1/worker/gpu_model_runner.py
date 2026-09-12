@@ -3978,9 +3978,6 @@ class GPUModelRunner(
             _fw_ev1.synchronize()
             _fw_acc.append((_nt, _fw_ev0.elapsed_time(_fw_ev1)))
             _fw_n += 1
-            if _fw_n % 128 == 0:
-                _fw_dump()
-            _fw_n += 1
             if _fw_n % 100 == 0:
                 _fw_dump()
         return _out
