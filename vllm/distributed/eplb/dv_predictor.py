@@ -39,6 +39,7 @@ Routing is identical eager vs graph, so this is not a measurement compromise.
 from __future__ import annotations
 
 import os
+import time
 
 import numpy as np
 import torch
@@ -263,6 +264,7 @@ class DefaultVectorHarness:
         # free-and-retry under a full KV cache: ~1.2 s single-rank stalls at every prefill wave (719227).
         self._wbufs: dict[str, torch.Tensor] = {}
         self._load_bufs: dict[int, torch.Tensor] = {}
+        self._timing = os.environ.get("VLLM_PROACTIVE_GPU_TIMING", "0") == "1"   # host time of step() per forward
         # Periodic flush: the harness lives in a TP-worker process whose atexit
         # does not reliably fire on worker kill (see project gotchas), so write
         # the npz incrementally every `flush_every` records.
@@ -376,6 +378,15 @@ class DefaultVectorHarness:
                 shape ``[num_tokens, hidden]``.
             moe_input: the MoE block input ``post_attn_norm(h)``, ``[T, hidden]``.
         """
+        if self._timing:
+            _t0 = time.perf_counter()
+            try:
+                return self._step_impl(layer_idx, h_resid, moe_input)
+            finally:
+                self._step_host = getattr(self, "_step_host", 0.0) + (time.perf_counter() - _t0)
+        return self._step_impl(layer_idx, h_resid, moe_input)
+
+    def _step_impl(self, layer_idx: int, h_resid: torch.Tensor, moe_input: torch.Tensor) -> None:
         if layer_idx == self._first_layer:
             # New forward pass: bump the pass counter and drop stale predictions
             # that crossed the forward boundary (e.g. last layer's +k).

@@ -1464,6 +1464,23 @@ class EplbState:
         """GPU-side planner + peer-pull mover: apply layer_idx's pending move, then plan and
         pull layer_idx+LEAD from the predictor's global GPU load. No host sync anywhere."""
         g = self._gpu
+        if g.timing:
+            _t0 = perf_counter()
+            try:
+                return self._gpu_hook_impl(layer_idx, num_tokens)
+            finally:
+                _h = getattr(self.predictor, "harness", None)
+                self._hook_host = getattr(self, "_hook_host", 0.0) + (perf_counter() - _t0)
+                if layer_idx == 0 and getattr(self, "_hook_host_n", 0) % 16 == 15:
+                    logger.info("HOOK TIMING fwd %d: hook host %.1f ms/forward, predictor step host %.1f ms/forward (16-forward means)",
+                                self.pass_counter, self._hook_host * 1e3 / 16, getattr(_h, "_step_host", 0.0) * 1e3 / 16)
+                    self._hook_host = 0.0
+                    if _h is not None: _h._step_host = 0.0
+                if layer_idx == 0: self._hook_host_n = getattr(self, "_hook_host_n", 0) + 1
+        return self._gpu_hook_impl(layer_idx, num_tokens)
+
+    def _gpu_hook_impl(self, layer_idx: int, num_tokens: int | None = None) -> None:
+        g = self._gpu
         model_state = next(iter(self.model_states.values()))
         upd = lambda t, row: self._update_layer_maps_gpu(model_state, t, row)
         if layer_idx == 0:

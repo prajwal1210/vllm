@@ -16,7 +16,9 @@ base + rank * rank_stride + tensor offset + slot * row_bytes: one pointer, integ
 """
 from __future__ import annotations
 
+import collections
 import os
+import time
 import torch
 import triton
 import triton.language as tl
@@ -497,6 +499,12 @@ class GpuMover:
         self.issued_seq = [0] * self.L
         self._err_check = 0
         self._dbg = os.environ.get("VLLM_PROACTIVE_DEBUG", "0") != "0"; self._dbg_n = 0
+        # VLLM_PROACTIVE_GPU_TIMING=1: CUDA-event timing of the controller's compute-stream pieces per layer
+        # (gather wait, planner, apply wait, apply+map) and host time of issue/apply, summed per forward and
+        # logged every 16 forwards. Diagnostics: ~4 event records per layer.
+        self.timing = os.environ.get("VLLM_PROACTIVE_GPU_TIMING", "0") == "1"
+        self._tev = []          # (kind, start_event, end_event) of the current forward
+        self._tsum = collections.Counter(); self._tn = 0; self._thost = collections.Counter()
         torch.cuda.synchronize()
         # ---- staging (nbuf sets), tables, events, barrier flag
         self.nbuf = max(2, int(nbuf))
@@ -607,9 +615,12 @@ class GpuMover:
         cur = self.model_state.physical_to_logical_map[t]
         out, src = self.new_map[t], self.src[t]
         seq = self.seq_fn()
+        th0 = time.perf_counter() if self.timing else 0.0
         if self.sync == "fabric":
+            e0 = self._tick("gather")
             gather_pred_kernel[(1,)](self.view32, self.rank_stride4, self.pred_off4[t], self.pflag_off4[t], seq,
                                      self.load_glob[t], self.err, R=self.world, E=self.E, E_POW2=self.e_pow2, MAX_SPIN=self.MAX_SPIN)
+            self._tock(e0)
             load_gpu = self.load_glob[t]
             if self._dbg and self.rank == 0 and t == 5 and self._dbg_n < 24:
                 self._dbg_n += 1
@@ -619,6 +630,7 @@ class GpuMover:
                 remote = [float((self.view32[q, self.pred_off4[t]:self.pred_off4[t] + self.E].view(torch.float32) * ar).sum()) for q in range(self.world)]
                 logger.info("DBG gather L%d seq=%d sum=%.0f chk=%.0f flags=%s slot chks=%s err=%d", t, seq, float(load_gpu.sum()),
                             float((load_gpu * ar).sum()), flags, [round(r) for r in remote], int(self.err))
+        e1 = self._tick("plan")
         if self.policy == "replicate" and self.RR > 0:
             replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
         elif self.policy == "lpt":
@@ -627,6 +639,7 @@ class GpuMover:
             bestpair_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         else:
             swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+        self._tock(e1)
         if self.stats:
             self.st_changed += (src >= 0).sum()
             rl_old = self._rank_loads(load_gpu, cur)
@@ -663,17 +676,22 @@ class GpuMover:
             self.done[t].record(self.stream)
         self.issued[t] = True
         self.issued_seq[t] = seq
+        if self.timing: self._thost["issue"] += time.perf_counter() - th0
 
     def apply(self, t: int, update_maps) -> None:
         """At layer t's hook: wait for the pulls, write staging into the weights where the
         source table says so, and flip layer t's map to the planned one."""
         if not self.issued[t]:
             return
+        th0 = time.perf_counter() if self.timing else 0.0
+        e0 = self._tick("wait")
         torch.cuda.current_stream().wait_event(self.done[t])
         if self.sync == "fabric":
             # every rank has pulled layer t (nobody still reads my old rows) before I overwrite them
             wait_flags_kernel[(1,)](self.view32, self.rank_stride4, self.dflag_off4[t], self.issued_seq[t], self.err,
                                     R=self.world, MAX_SPIN=self.MAX_SPIN)
+        self._tock(e0)
+        e1 = self._tick("apply")
         st = self.stage[t % self.nbuf]; src = self.src[t]
         if self.fused:
             apply_all_kernel[(len(st), self.spr, self.max_chunks)](
@@ -689,7 +707,38 @@ class GpuMover:
                 apply_kernel[grid](src, st[j].reshape(-1).view(torch.int32), b.data.reshape(-1).view(torch.int32), row4, self.rank,
                                    SPR=self.spr, BLOCK=self.BLOCK)
             update_maps(t, self.new_map[t])
+        self._tock(e1)
         self.issued[t] = False
+        if self.timing: self._thost["apply"] += time.perf_counter() - th0
+
+    def _tick(self, kind: str):
+        if not self.timing:
+            return None
+        e = torch.cuda.Event(enable_timing=True); e.record()
+        return (kind, e)
+
+    def _tock(self, tk) -> None:
+        if tk is None:
+            return
+        e = torch.cuda.Event(enable_timing=True); e.record()
+        self._tev.append((tk[0], tk[1], e))
+
+    def _timing_rollup(self, pass_id: int) -> None:
+        """Pass boundary: the previous forward's events are complete (the sampler synced), so elapsed_time is
+        free of syncs. Accumulate per-kind GPU ms and host ms; log every 16 forwards with the controller active."""
+        if not self.timing:
+            return
+        if self._tev:
+            for kind, a, b in self._tev:
+                self._tsum[kind] += a.elapsed_time(b)
+            self._tev.clear(); self._tn += 1
+            if self._tn % 16 == 0:
+                n = self._tn
+                logger.info("GPU TIMING fwd %d (mean of %d controller forwards): compute-stream ms gather %.1f plan %.1f "
+                            "wait %.1f apply %.1f | host ms issue %.1f apply %.1f",
+                            pass_id, n, self._tsum["gather"] / n, self._tsum["plan"] / n, self._tsum["wait"] / n,
+                            self._tsum["apply"] / n, self._thost["issue"] * 1e3 / n, self._thost["apply"] * 1e3 / n)
+                self._tsum.clear(); self._thost.clear(); self._tn = 0
 
     def verify_replicas(self, pass_id: int) -> None:
         """VLLM_PROACTIVE_GPU_VERIFY=2: every replica slot must hold the same bytes as its home slot.
@@ -716,6 +765,7 @@ class GpuMover:
 
     def report(self, pass_id: int) -> None:
         """One sync per forward (pass boundary): log the GPU-side stats and reset."""
+        self._timing_rollup(pass_id)
         self.verify_replicas(pass_id)
         self._err_check += 1
         if self.sync == "fabric" and self._err_check % 16 == 0 and int(self.err) != 0:
