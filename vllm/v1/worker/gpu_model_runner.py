@@ -3951,6 +3951,7 @@ class GPUModelRunner(
         global _fw_path, _fw_ev0, _fw_ev1, _fw_n
         if _fw_path is None:
             _fw_path = _os_fw.environ.get("VLLM_LOG_FORWARD", "")
+            logger.info("VLLM_LOG_FORWARD=%r (per-forward CUDA-event log, dumped every 100 forwards)", _fw_path)
             if _fw_path:
                 _atexit_fw.register(_fw_dump)
         _fw = bool(_fw_path) and not (
