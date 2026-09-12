@@ -61,6 +61,10 @@ __all__ = [
 # back to torch off-GPU. add-rmsnorm has no non-mutating vLLM op -> Triton too.
 # cuBLAS does the three GEMMs.
 # ---------------------------------------------------------------------------
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
 try:
     import triton
     import triton.language as tl
@@ -504,7 +508,7 @@ class DefaultVectorHarness:
             # Nemotron-style router: scores = sigmoid(logits) + correction bias,
             # top-k over the scores. rinv restores the true logits scale.
             eps = self.next_norm_eps[src_layer]
-            out = self._wbuf("lg32", x.shape[0], logits_n.shape[1], torch.float32, x.device)
+            out = self._work_view("lg32", x.shape[0], logits_n.shape[1], torch.float32, x.device)
             torch.mul(logits_n, self._rinv(x, eps), out=out)
             return out.sigmoid_().add_(self.next_score_bias[src_layer])
         bias = self.next_bias.get(src_layer)
@@ -513,7 +517,7 @@ class DefaultVectorHarness:
         eps = self.next_norm_eps[src_layer]
         # fp32 result in a work buffer (the top-k kernel reads any dtype as fp32; the former cast back to
         # the logits dtype only re-introduced bf16 ties)
-        out = self._wbuf("lg32", x.shape[0], logits_n.shape[1], torch.float32, x.device)
+        out = self._work_view("lg32", x.shape[0], logits_n.shape[1], torch.float32, x.device)
         torch.mul(logits_n, self._rinv(x, eps), out=out)
         return out.add_(bias)
 
@@ -585,7 +589,7 @@ class DefaultVectorHarness:
             w, ids = _route_topk(lg, self.top_k, renormalize=self.renormalize)
             self._pending[(t, "chained", j)] = ids
 
-    def _wbuf(self, name: str, n: int, width: int, dtype: torch.dtype, device) -> torch.Tensor:
+    def _work_view(self, name: str, n: int, width: int, dtype: torch.dtype, device) -> torch.Tensor:
         """[n, width] view of a grow-only buffer (rows rounded up to a power of two): after the profile
         run (max tokens) the per-layer predictor path allocates nothing."""
         buf = self._wbufs.get(name)
@@ -597,8 +601,8 @@ class DefaultVectorHarness:
         return buf[:n]
 
     def _topk_out(self, n: int, device) -> tuple[torch.Tensor, torch.Tensor]:
-        return (self._wbuf("tk_val", n, self.top_k, torch.float32, device),
-                self._wbuf("tk_idx", n, self.top_k, torch.int64, device))
+        return (self._work_view("tk_val", n, self.top_k, torch.float32, device),
+                self._work_view("tk_idx", n, self.top_k, torch.int64, device))
 
     @staticmethod
     def _rinv(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -618,7 +622,7 @@ class DefaultVectorHarness:
         (gpt-oss) the RMSNorm scalar can't be dropped, so we apply
         ``logits_n = rinv·(x@M) + bias``, rinv from the residual ``h``. Returns ids."""
         M = self._ensure_M(layer_idx, h_resid)
-        logits_n = torch.matmul(h_resid, M, out=self._wbuf("lg", h_resid.shape[0], M.shape[1], M.dtype, h_resid.device))  # x@M
+        logits_n = torch.matmul(h_resid, M, out=self._work_view("lg", h_resid.shape[0], M.shape[1], M.dtype, h_resid.device))  # x@M
         if self.scheme == "default_vector" and logits is not None:
             w, ids = _route_topk(logits, self.top_k, renormalize=self.renormalize)
             W = self._scatter_w(w, ids, h_resid)
