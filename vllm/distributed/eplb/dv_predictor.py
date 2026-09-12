@@ -71,7 +71,7 @@ except Exception:  # pragma: no cover - import guarded for CPU-only environments
 
 if _HAS_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["n_rows"])
     def _topk_kernel(x_ptr, val_ptr, idx_ptr, n_rows, E: tl.constexpr,
                      K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr):
         pid = tl.program_id(0)
@@ -89,7 +89,7 @@ if _HAS_TRITON:
             tl.store(idx_ptr + rows * K + k, idx, mask=rmask)
             x = tl.where(eoffs[None, :] == idx[:, None], -float("inf"), x)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["n_tok"])
     def _topk_halves_kernel(x_ptr, idx_ptr, n_tok, S: tl.constexpr,
                             E: tl.constexpr, K: tl.constexpr,
                             BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr):
@@ -132,7 +132,8 @@ def _topk_cfg(n: int) -> tuple[int, int]:
 
 
 def _route_topk(
-    logits: torch.Tensor, top_k: int, renormalize: bool
+    logits: torch.Tensor, top_k: int, renormalize: bool,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(renormalized softmax weights fp32, ids int64)`` for the top-k.
 
@@ -143,8 +144,11 @@ def _route_topk(
     """
     if _HAS_TRITON and logits.is_cuda:
         n, e = logits.shape
-        vals = torch.empty(n, top_k, device=logits.device, dtype=torch.float32)
-        ids = torch.empty(n, top_k, device=logits.device, dtype=torch.int64)
+        if out is not None:
+            vals, ids = out          # preallocated [n, top_k] fp32 / int64 (no per-call allocation)
+        else:
+            vals = torch.empty(n, top_k, device=logits.device, dtype=torch.float32)
+            ids = torch.empty(n, top_k, device=logits.device, dtype=torch.int64)
         BLOCK_M, nw = _topk_cfg(n)
         _topk_kernel[(triton.cdiv(n, BLOCK_M),)](
             logits, vals, ids, n, e, top_k, BLOCK_M,
@@ -152,7 +156,8 @@ def _route_topk(
         )
     else:
         vals, ids = torch.topk(logits.float(), top_k, dim=-1)
-    return torch.softmax(vals, dim=-1), ids
+    # callers that only need the SET pass renormalize=False and get the raw top-k logits back
+    return (torch.softmax(vals, dim=-1) if renormalize else vals), ids
 
 
 def _route_topk_halves(
@@ -248,6 +253,12 @@ class DefaultVectorHarness:
         self.next_scoring: dict[int, str] = {}
         self.next_score_bias: dict[int, torch.Tensor | None] = {}
         self._ones: torch.Tensor | None = None        # scatter_add src for load hist
+        # Grow-only work buffers for the live path (logits, biased logits, top-k values/ids, per-target
+        # load vectors). Serving steps vary in token count; allocating token-sized temporaries per layer
+        # (a [T, hidden] fp32 copy of the residual alone was 94 MB at T=8192) made the caching allocator
+        # free-and-retry under a full KV cache: ~1.2 s single-rank stalls at every prefill wave (719227).
+        self._wbufs: dict[str, torch.Tensor] = {}
+        self._load_bufs: dict[int, torch.Tensor] = {}
         # Periodic flush: the harness lives in a TP-worker process whose atexit
         # does not reliably fire on worker kill (see project gotchas), so write
         # the npz incrementally every `flush_every` records.
@@ -433,7 +444,10 @@ class DefaultVectorHarness:
     def warmup(self, device) -> None:
         """Compile the predictor's Triton top-k before serving (the first real forward otherwise pays the JIT)."""
         try:
-            _route_topk(torch.zeros(8, self.num_experts, device=device), self.top_k, renormalize=False)
+            for n in (1, 8, 64, 512, 513, 4096, 8192, 16384):
+                for dt in (torch.float32, torch.bfloat16):
+                    _route_topk(torch.zeros(n, self.num_experts, device=device, dtype=dt), self.top_k,
+                                renormalize=False, out=self._topk_out(n, device))
             torch.cuda.synchronize()
         except Exception as ex:  # noqa: BLE001
             logger.warning("DV predictor warm-up skipped: %r", ex)
@@ -490,15 +504,18 @@ class DefaultVectorHarness:
             # Nemotron-style router: scores = sigmoid(logits) + correction bias,
             # top-k over the scores. rinv restores the true logits scale.
             eps = self.next_norm_eps[src_layer]
-            rinv = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
-            sb = self.next_score_bias[src_layer]
-            return torch.sigmoid(logits_n.float() * rinv) + sb.float()
+            out = self._wbuf("lg32", x.shape[0], logits_n.shape[1], torch.float32, x.device)
+            torch.mul(logits_n, self._rinv(x, eps), out=out)
+            return out.sigmoid_().add_(self.next_score_bias[src_layer])
         bias = self.next_bias.get(src_layer)
         if bias is None:
             return logits_n
         eps = self.next_norm_eps[src_layer]
-        rinv = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
-        return (logits_n.float() * rinv + bias.float()).to(logits_n.dtype)
+        # fp32 result in a work buffer (the top-k kernel reads any dtype as fp32; the former cast back to
+        # the logits dtype only re-introduced bf16 ties)
+        out = self._wbuf("lg32", x.shape[0], logits_n.shape[1], torch.float32, x.device)
+        torch.mul(logits_n, self._rinv(x, eps), out=out)
+        return out.add_(bias)
 
     def _actual_scores(self, layer_idx: int, logits: torch.Tensor) -> torch.Tensor:
         """The CURRENT layer's routing scores from its real gate logits, so the
@@ -568,6 +585,27 @@ class DefaultVectorHarness:
             w, ids = _route_topk(lg, self.top_k, renormalize=self.renormalize)
             self._pending[(t, "chained", j)] = ids
 
+    def _wbuf(self, name: str, n: int, width: int, dtype: torch.dtype, device) -> torch.Tensor:
+        """[n, width] view of a grow-only buffer (rows rounded up to a power of two): after the profile
+        run (max tokens) the per-layer predictor path allocates nothing."""
+        buf = self._wbufs.get(name)
+        if (buf is None or buf.shape[0] < n or buf.shape[1] != width or buf.dtype != dtype
+                or buf.device != device):
+            cap = max(64, 1 << max(0, n - 1).bit_length())
+            buf = torch.empty(cap, width, dtype=dtype, device=device)
+            self._wbufs[name] = buf
+        return buf[:n]
+
+    def _topk_out(self, n: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+        return (self._wbuf("tk_val", n, self.top_k, torch.float32, device),
+                self._wbuf("tk_idx", n, self.top_k, torch.int64, device))
+
+    @staticmethod
+    def _rinv(x: torch.Tensor, eps: float) -> torch.Tensor:
+        """RMSNorm 1/rms(x) per row in fp32 WITHOUT materializing x in fp32 ([T, 1] only)."""
+        ss = torch.linalg.vector_norm(x, dim=-1, keepdim=True, dtype=torch.float32)
+        return torch.rsqrt(ss.square_().div_(x.shape[-1]).add_(eps))
+
     def _predict_full(
         self, layer_idx: int, h_resid: torch.Tensor, logits: torch.Tensor | None
     ) -> torch.Tensor:
@@ -579,7 +617,8 @@ class DefaultVectorHarness:
         ``W`` is the current routing scattered to [T, E]. With a next-router BIAS
         (gpt-oss) the RMSNorm scalar can't be dropped, so we apply
         ``logits_n = rinv·(x@M) + bias``, rinv from the residual ``h``. Returns ids."""
-        logits_n = h_resid @ self._ensure_M(layer_idx, h_resid)  # x@M (x = h)
+        M = self._ensure_M(layer_idx, h_resid)
+        logits_n = torch.matmul(h_resid, M, out=self._wbuf("lg", h_resid.shape[0], M.shape[1], M.dtype, h_resid.device))  # x@M
         if self.scheme == "default_vector" and logits is not None:
             w, ids = _route_topk(logits, self.top_k, renormalize=self.renormalize)
             W = self._scatter_w(w, ids, h_resid)
@@ -587,7 +626,8 @@ class DefaultVectorHarness:
         # rinv uses x=h (exact for residual; default_vector+bias would need approx,
         # but that path needs vectors we only have for Qwen3, which is bias-free).
         logits_n = self._apply_bias(layer_idx, logits_n, h_resid)
-        _, next_ids = _route_topk(logits_n, self.top_k, renormalize=False)
+        _, next_ids = _route_topk(logits_n, self.top_k, renormalize=False,
+                                  out=self._topk_out(logits_n.shape[0], logits_n.device))
         self._store_load(layer_idx + 1, next_ids)
         return next_ids
 
@@ -600,7 +640,12 @@ class DefaultVectorHarness:
         n = flat.numel()
         if self._ones is None or self._ones.shape[0] < n or self._ones.device != flat.device:
             self._ones = torch.ones(n, device=flat.device, dtype=torch.float32)
-        load = torch.zeros(self.num_experts, device=flat.device, dtype=torch.float32)
+        load = self._load_bufs.get(target)
+        if load is None or load.device != flat.device:
+            load = torch.zeros(self.num_experts, device=flat.device, dtype=torch.float32)
+            self._load_bufs[target] = load
+        else:
+            load.zero_()          # persistent per-target vector: consumed (published / all-reduced) at this layer
         load.scatter_add_(0, flat, self._ones[:n])
         self.pred_load_by_layer[target] = load
 
