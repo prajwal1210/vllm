@@ -496,6 +496,7 @@ class GpuMover:
         self.err = torch.zeros(1, dtype=torch.int32, device=device)          # flag waits that hit MAX_SPIN
         self.issued_seq = [0] * self.L
         self._err_check = 0
+        self._dbg = os.environ.get("VLLM_PROACTIVE_DEBUG", "0") != "0"; self._dbg_n = 0
         torch.cuda.synchronize()
         # ---- staging (nbuf sets), tables, events, barrier flag
         self.nbuf = max(2, int(nbuf))
@@ -588,8 +589,15 @@ class GpuMover:
         the layer's published flag. Called by the predictor in place of the per-layer NCCL all-reduce."""
         if load.dtype != torch.float32 or not load.is_contiguous():
             load = load.float().contiguous()
+        sq = self.seq_fn() if seq is None else seq
         publish_pred_kernel[(1,)](load, self.view32, self.rank, self.rank_stride4, self.pred_off4[t], self.pflag_off4[t],
-                                  self.seq_fn() if seq is None else seq, E=self.E, E_POW2=self.e_pow2)
+                                  sq, E=self.E, E_POW2=self.e_pow2)
+        if self._dbg and self.rank == 0 and t == 5 and self._dbg_n < 24:
+            torch.cuda.synchronize()
+            ar = torch.arange(self.E, device=load.device, dtype=torch.float32)
+            mine = self.view32[self.rank, self.pred_off4[t]:self.pred_off4[t] + self.E].view(torch.float32)
+            logger.info("DBG publish L%d seq=%d local sum=%.0f chk=%.0f slot chk=%.0f flag=%d", t, sq, float(load.sum()),
+                        float((load * ar).sum()), float((mine * ar).sum()), int(self.view32[self.rank, self.pflag_off4[t]]))
 
     def issue(self, t: int, load_gpu: torch.Tensor) -> None:
         """Plan layer t on the GPU from the global predicted load and pull its incoming
@@ -603,6 +611,14 @@ class GpuMover:
             gather_pred_kernel[(1,)](self.view32, self.rank_stride4, self.pred_off4[t], self.pflag_off4[t], seq,
                                      self.load_glob[t], self.err, R=self.world, E=self.E, E_POW2=self.e_pow2, MAX_SPIN=self.MAX_SPIN)
             load_gpu = self.load_glob[t]
+            if self._dbg and self.rank == 0 and t == 5 and self._dbg_n < 24:
+                self._dbg_n += 1
+                torch.cuda.synchronize()
+                ar = torch.arange(self.E, device=load_gpu.device, dtype=torch.float32)
+                flags = [int(self.view32[q, self.pflag_off4[t]]) for q in range(self.world)]
+                remote = [float((self.view32[q, self.pred_off4[t]:self.pred_off4[t] + self.E].view(torch.float32) * ar).sum()) for q in range(self.world)]
+                logger.info("DBG gather L%d seq=%d sum=%.0f chk=%.0f flags=%s slot chks=%s err=%d", t, seq, float(load_gpu.sum()),
+                            float((load_gpu * ar).sum()), flags, [round(r) for r in remote], int(self.err))
         if self.policy == "replicate" and self.RR > 0:
             replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
         elif self.policy == "lpt":
