@@ -1471,9 +1471,10 @@ class EplbState:
             finally:
                 _h = getattr(self.predictor, "harness", None)
                 self._hook_host = getattr(self, "_hook_host", 0.0) + (perf_counter() - _t0)
-                if layer_idx == 0 and getattr(self, "_hook_host_n", 0) % 16 == 15:
-                    logger.info("HOOK TIMING fwd %d: hook host %.1f ms/forward, predictor step host %.1f ms/forward (16-forward means)",
-                                self.pass_counter, self._hook_host * 1e3 / 16, getattr(_h, "_step_host", 0.0) * 1e3 / 16)
+                _ev = g.timing_every
+                if layer_idx == 0 and getattr(self, "_hook_host_n", 0) % _ev == _ev - 1:
+                    logger.info("HOOK TIMING fwd %d: hook host %.1f ms/forward, predictor step host %.1f ms/forward (%d-forward means)",
+                                self.pass_counter, self._hook_host * 1e3 / _ev, getattr(_h, "_step_host", 0.0) * 1e3 / _ev, _ev)
                     self._hook_host = 0.0
                     if _h is not None: _h._step_host = 0.0
                 if layer_idx == 0: self._hook_host_n = getattr(self, "_hook_host_n", 0) + 1

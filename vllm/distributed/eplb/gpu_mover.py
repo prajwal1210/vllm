@@ -503,6 +503,7 @@ class GpuMover:
         # (gather wait, planner, apply wait, apply+map) and host time of issue/apply, summed per forward and
         # logged every 16 forwards. Diagnostics: ~4 event records per layer.
         self.timing = os.environ.get("VLLM_PROACTIVE_GPU_TIMING", "0") == "1"
+        self.timing_every = max(1, int(os.environ.get("VLLM_PROACTIVE_GPU_TIMING_EVERY", "16")))
         self._tev = []          # (kind, start_event, end_event) of the current forward
         self._tsum = collections.Counter(); self._tn = 0; self._thost = collections.Counter()
         torch.cuda.synchronize()
@@ -732,7 +733,7 @@ class GpuMover:
             for kind, a, b in self._tev:
                 self._tsum[kind] += a.elapsed_time(b)
             self._tev.clear(); self._tn += 1
-            if self._tn % 16 == 0:
+            if self._tn % self.timing_every == 0:
                 n = self._tn
                 logger.info("GPU TIMING fwd %d (mean of %d controller forwards): compute-stream ms gather %.1f plan %.1f "
                             "wait %.1f apply %.1f | host ms issue %.1f apply %.1f",
