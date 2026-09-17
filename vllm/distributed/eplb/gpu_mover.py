@@ -49,7 +49,7 @@ def _src_table(orig, cur, slots, valid, pos_ptr, sentinel, E: tl.constexpr):
 
 
 @triton.jit
-def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: tl.constexpr,
+def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps, K: tl.constexpr,
                      R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
     """MinMove rule on GPU: up to K hottest-slot-on-busiest-rank <-> coldest-slot-on-emptiest-
     rank swaps on the predicted load; no-op when the predicted total is below thr (dummy pass)."""
@@ -70,7 +70,7 @@ def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: tl.co
         vh = tl.max(ph, axis=0); vl = tl.min(pl, axis=0)
         sh = tl.min(tl.where(ph == vh, slots, P), axis=0)
         sl = tl.min(tl.where(pl == vl, slots, P), axis=0)
-        ok = active & (hi != lo) & (vh > vl) & (mn + vh - vl < mx)
+        ok = active & (hi != lo) & (vh > vl) & (mn + vh - vl < mx) & (mx > (1.0 + eps) * (total / R))   # gain threshold: flat layers stay put
         eh = tl.sum(tl.where(slots == sh, cur, 0), axis=0)
         el = tl.sum(tl.where(slots == sl, cur, 0), axis=0)
         cur = tl.where(ok & (slots == sh), el, tl.where(ok & (slots == sl), eh, cur))
@@ -79,7 +79,7 @@ def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: tl.co
 
 
 @triton.jit
-def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: tl.constexpr,
+def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps, K: tl.constexpr,
                          R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
     """Bounded best-pair swaps on the predicted load: up to K times take the busiest rank hi and the
     emptiest rank lo and swap the (slot on hi, slot on lo) pair that minimizes max(new hi load,
@@ -112,7 +112,7 @@ def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: t
         sj = tl.min(tl.min(tl.where(hit & (ii == si), jj, SPR), axis=1), axis=0)
         sh = hi * SPR + si
         sl = lo * SPR + sj
-        ok = active & (hi != lo) & (best < mx)
+        ok = active & (hi != lo) & (best < mx) & (mx > (1.0 + eps) * (total / R))   # gain threshold: flat layers stay put
         eh = tl.sum(tl.where(slots == sh, cur, 0), axis=0)
         el = tl.sum(tl.where(slots == sl, cur, 0), axis=0)
         cur = tl.where(ok & (slots == sh), el, tl.where(ok & (slots == sl), eh, cur))
@@ -121,7 +121,7 @@ def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: t
 
 
 @triton.jit
-def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr,
+def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps,
                     R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
     """Full capacity-balanced LPT re-placement on the predicted load; stay-put experts keep
     their slot, incoming ones fill freed slots. No-op below thr."""
@@ -157,7 +157,8 @@ def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr,
             ok = (dst_slot < P) & (src_slot < P)
             src_log = tl.sum(tl.where(slots == src_slot, orig, 0), axis=0)
             new = tl.where(ok & (slots == dst_slot), src_log, new)
-    cur = tl.where(total >= thr, new, orig)
+    rl0 = tl.sum(tl.reshape(tl.load(load_ptr + orig), [R, SPR]), axis=1)
+    cur = tl.where((total >= thr) & (tl.max(rl0, axis=0) > (1.0 + eps) * (total / R)), new, orig)   # gain threshold
     tl.store(out_ptr + slots, cur)
     tl.store(src_ptr + slots, _src_table(orig, cur, slots, slots >= 0, pos_ptr, P, E=P))
 
@@ -321,7 +322,7 @@ def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.cons
 
 
 @triton.jit
-def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: tl.constexpr, RR: tl.constexpr,
+def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps, K: tl.constexpr, RR: tl.constexpr,
                           R: tl.constexpr, SPR: tl.constexpr, SPP: tl.constexpr, E: tl.constexpr):
     """Replication + swaps on the predicted load. Slot layout: on every rank the first SPR-RR slots
     are HOME slots (every expert has exactly one home) and the last RR slots are REDUNDANT slots.
@@ -362,7 +363,7 @@ def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: 
         cand = tl.where((holds == 0) & (free > 0), rl, float("inf"))
         mn = tl.min(cand, axis=0)
         nocand = mn == float("inf")
-        ok = active & (filled < RR * R) & (mx > 0) & (nocand == 0)
+        ok = active & (filled < RR * R) & (mx > 0) & (nocand == 0) & (tl.max(rl, axis=0) > (1.0 + eps) * (total / R))   # copies only while a rank exceeds the mean by eps
         r_sel = tl.min(tl.where(cand == mn, ranks, R), axis=0)
         s_sel = tl.min(tl.where((cur == -1) & (srank == r_sel), sp, R * SPP), axis=0)
         new_per = le / (re + 1).to(tl.float32)
@@ -395,7 +396,7 @@ def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: 
         sj = tl.min(tl.min(tl.where(hit & (ii == si), jj, SPP), axis=1), axis=0)
         sh = hi * SPP + si
         sl = lo * SPP + sj
-        ok = active & (hi != lo) & (best < mx)
+        ok = active & (hi != lo) & (best < mx) & (mx > (1.0 + eps) * (total / R))
         eh = tl.sum(tl.where(sp == sh, cur, 0), axis=0)
         el = tl.sum(tl.where(sp == sl, cur, 0), axis=0)
         vh = tl.sum(tl.where(sp == sh, per, 0.0), axis=0)
@@ -510,6 +511,9 @@ class GpuMover:
         self.load_glob = torch.zeros(self.L, self.E, device=device)           # gathered global load per layer
         self.scratch = torch.empty(max(self.P, self.e_pow2), dtype=torch.int32, device=device)   # planner source-table scratch [E]
         self.map_eb = max(1, min(self.E, 16384 // self.maxr_pow2))          # experts per chunk in map_update (tile <= 16k)
+        # relative gain threshold: planners stop once the busiest rank is within eps of the mean rank load (no churn on
+        # flat layers; Nemotron-3 Super moved 16 slots per layer to fix 1.03 -> 1.00)
+        self.eps = float(os.environ.get("VLLM_PROACTIVE_GPU_EPS", "0.02"))
         self.err = torch.zeros(1, dtype=torch.int32, device=device)          # flag waits that hit MAX_SPIN
         self.issued_seq = [0] * self.L
         self._err_check = 0
@@ -555,8 +559,8 @@ class GpuMover:
         self._cur_map = torch.zeros(self.L, self.P, dtype=torch.int32, device=device)  # planned map (physical -> logical) per layer
         self._cur_any = False
         logger.info("GPU mover: %d layers x %d tensors re-homed into %.1f GB fabric memory per rank "
-                    "(row bytes %s), policy=%s swaps=%d gate=%.0f activations, staging x%d, sync=%s",
-                    self.L, len(nb), total / 2**30, self.row_bytes, policy, self.swaps, self.thr, self.nbuf, self.sync)
+                    "(row bytes %s), policy=%s swaps=%d gate=%.0f activations eps=%.3f, staging x%d, sync=%s",
+                    self.L, len(nb), total / 2**30, self.row_bytes, policy, self.swaps, self.thr, self.eps, self.nbuf, self.sync)
         self.warmup()
 
     def warmup(self) -> None:
@@ -569,13 +573,13 @@ class GpuMover:
         out = torch.empty_like(self.new_map[t]); src = torch.empty_like(self.src[t])
         zero = torch.zeros(self.E, device=cur.device)
         if self.policy == "replicate" and self.RR > 0:
-            replicate_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
+            replicate_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, self.eps, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
         elif self.policy == "lpt":
-            lpt_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, R=self.world, P=self.P, SPR=self.spr)
+            lpt_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, self.eps, R=self.world, P=self.P, SPR=self.spr)
         elif self.policy in ("bestpair", "replicate"):
-            bestpair_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+            bestpair_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         else:
-            swap_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+            swap_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         src.fill_(-1); out.copy_(cur)                       # thr=1 > total 0 -> no-op plan; make it explicit
         st = self.stage[0]
         if self.sync == "fabric":
@@ -648,13 +652,13 @@ class GpuMover:
                             float((load_gpu * ar).sum()), flags, [round(r) for r in remote], int(self.err))
         e1 = self._tick("plan")
         if self.policy == "replicate" and self.RR > 0:
-            replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
+            replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, self.eps, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
         elif self.policy == "lpt":
-            lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, R=self.world, P=self.P, SPR=self.spr)
+            lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, self.eps, R=self.world, P=self.P, SPR=self.spr)
         elif self.policy in ("bestpair", "replicate"):
-            bestpair_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+            bestpair_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         else:
-            swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+            swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         self._tock(e1)
         if self.stats:
             self.st_changed += (src >= 0).sum()
