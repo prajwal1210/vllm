@@ -34,15 +34,22 @@ def _align(x: int, a: int) -> int:
 
 # ------------------------------------------------------------------ planner kernels ------
 @triton.jit
-def _src_table(orig, cur, slots, P: tl.constexpr):
-    """src[s] = old slot holding the expert now at slot s, or -1 if unchanged."""
-    eq = orig[None, :] == cur[:, None]                         # [P, P]
-    src = tl.min(tl.where(eq, slots[None, :], P), axis=1)      # smallest old slot holding it (replicas: any copy)
-    return tl.where(cur == orig, -1, src)
+def _src_table(orig, cur, slots, valid, pos_ptr, sentinel, E: tl.constexpr):
+    """src[s] = the smallest OLD slot holding the expert now at slot s, or -1 where the slot is unchanged.
+    O(P + E) in one CTA: scatter pos[e] = min old slot with orig == e into an [E] scratch (atomic_min), then
+    gather pos[cur]. The former [P, P] comparison matrix was 262k elements at E=512 (register spills, minutes
+    of compile). Loads after the barriers are volatile: the atomics bypass L1, a cached line would be stale."""
+    ex = tl.arange(0, E)
+    tl.store(pos_ptr + ex, tl.zeros([E], tl.int32) + sentinel)
+    tl.debug_barrier()
+    tl.atomic_min(pos_ptr + orig, slots, mask=valid & (orig >= 0))
+    tl.debug_barrier()
+    so = tl.load(pos_ptr + cur, mask=valid & (cur >= 0), other=sentinel, volatile=True)
+    return tl.where(cur == orig, -1, so)
 
 
 @triton.jit
-def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constexpr,
+def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: tl.constexpr,
                      R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
     """MinMove rule on GPU: up to K hottest-slot-on-busiest-rank <-> coldest-slot-on-emptiest-
     rank swaps on the predicted load; no-op when the predicted total is below thr (dummy pass)."""
@@ -68,11 +75,11 @@ def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constexpr,
         el = tl.sum(tl.where(slots == sl, cur, 0), axis=0)
         cur = tl.where(ok & (slots == sh), el, tl.where(ok & (slots == sl), eh, cur))
     tl.store(out_ptr + slots, cur)
-    tl.store(src_ptr + slots, _src_table(orig, cur, slots, P))
+    tl.store(src_ptr + slots, _src_table(orig, cur, slots, slots >= 0, pos_ptr, P, E=P))
 
 
 @triton.jit
-def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constexpr,
+def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: tl.constexpr,
                          R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
     """Bounded best-pair swaps on the predicted load: up to K times take the busiest rank hi and the
     emptiest rank lo and swap the (slot on hi, slot on lo) pair that minimizes max(new hi load,
@@ -110,11 +117,11 @@ def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constex
         el = tl.sum(tl.where(slots == sl, cur, 0), axis=0)
         cur = tl.where(ok & (slots == sh), el, tl.where(ok & (slots == sl), eh, cur))
     tl.store(out_ptr + slots, cur)
-    tl.store(src_ptr + slots, _src_table(orig, cur, slots, P))
+    tl.store(src_ptr + slots, _src_table(orig, cur, slots, slots >= 0, pos_ptr, P, E=P))
 
 
 @triton.jit
-def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr,
+def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr,
                     R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
     """Full capacity-balanced LPT re-placement on the predicted load; stay-put experts keep
     their slot, incoming ones fill freed slots. No-op below thr."""
@@ -152,7 +159,7 @@ def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr,
             new = tl.where(ok & (slots == dst_slot), src_log, new)
     cur = tl.where(total >= thr, new, orig)
     tl.store(out_ptr + slots, cur)
-    tl.store(src_ptr + slots, _src_table(orig, cur, slots, P))
+    tl.store(src_ptr + slots, _src_table(orig, cur, slots, slots >= 0, pos_ptr, P, E=P))
 
 
 # ------------------------------------------------------------------ copy kernels ---------
@@ -280,32 +287,41 @@ def wait_flags_kernel(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R: tl.con
 
 @triton.jit
 def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
-                      SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr):
-    """Fused per-layer map flip with replicas: p2l[:] = row; l2p[e, 0..cnt[e]) = the slots holding e
-    (any order; the router splits tokens across them by a token-index hash), the rest -1; cnt[e].
-    Slots are iterated in a padded space of R x SPP (SPP = next power of two >= SPR); pad entries are
-    masked out and never stored."""
+                      SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr):
+    """Fused per-layer map flip with replicas: p2l[:] = row; l2p[e, 0..cnt[e]) = the slots holding e in
+    ascending order (identical on every rank), the rest -1; cnt[e]. O(P + E x MAXR): counts and positions
+    come from one atomic_add per slot, then each expert's <= MAXR slots are sorted. The [E, MAXR_POW2] work
+    runs in chunks of EB experts so the sort tile stays small (512 experts x 128 slots exceeded shared memory).
+    Slots run over a padded R x SPP space; pads are masked and never stored."""
     sp = tl.arange(0, R * SPP)
     j = sp % SPP
     valid = j < SPR
     real = (sp // SPP) * SPR + j
     experts = tl.arange(0, E)
     ks = tl.arange(0, MAXR_POW2)
+    kmask = ks[None, :] < L2P_STRIDE
     row = tl.load(row_ptr + real, mask=valid, other=-1)
     tl.store(p2l_ptr + real, row, mask=valid)
-    eq = row[None, :] == experts[:, None]                          # [E, R*SPP]; pads (-1) never match
-    eqi = eq.to(tl.int32)
-    cnt = tl.sum(eqi, axis=1)                                      # [E]
-    pos = tl.cumsum(eqi, axis=1) - 1                               # replica index within its expert
-    base = experts.to(tl.int64)[:, None] * L2P_STRIDE
-    tl.store(l2p_ptr + base + ks[None, :], tl.full([E, MAXR_POW2], -1, tl.int32),
-             mask=(ks[None, :] < L2P_STRIDE) & (ks[None, :] >= cnt[:, None]))
-    tl.store(l2p_ptr + base + pos, real[None, :] + tl.zeros([E, R * SPP], tl.int32), mask=eq)
-    tl.store(cnt_ptr + experts, cnt)
+    tl.store(cnt_ptr + experts, tl.zeros([E], tl.int32))
+    for e0 in range(0, E, EB):
+        base = (e0 + tl.arange(0, EB)).to(tl.int64)[:, None] * L2P_STRIDE
+        tl.store(l2p_ptr + base + ks[None, :], tl.full([EB, MAXR_POW2], -1, tl.int32), mask=kmask)
+    tl.debug_barrier()
+    ok = valid & (row >= 0)
+    k = tl.atomic_add(cnt_ptr + row, 1, mask=ok)
+    tl.store(l2p_ptr + row.to(tl.int64) * L2P_STRIDE + k, real, mask=ok)
+    tl.debug_barrier()
+    for e0 in range(0, E, EB):
+        base = (e0 + tl.arange(0, EB)).to(tl.int64)[:, None] * L2P_STRIDE
+        t = tl.load(l2p_ptr + base + ks[None, :], mask=kmask, other=2147483647, volatile=True)
+        t = tl.where(t < 0, 2147483647, t)
+        t = tl.sort(t, dim=1)
+        t = tl.where(t == 2147483647, -1, t)
+        tl.store(l2p_ptr + base + ks[None, :], t, mask=kmask)
 
 
 @triton.jit
-def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.constexpr, RR: tl.constexpr,
+def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, K: tl.constexpr, RR: tl.constexpr,
                           R: tl.constexpr, SPR: tl.constexpr, SPP: tl.constexpr, E: tl.constexpr):
     """Replication + swaps on the predicted load. Slot layout: on every rank the first SPR-RR slots
     are HOME slots (every expert has exactly one home) and the last RR slots are REDUNDANT slots.
@@ -387,11 +403,8 @@ def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, thr, K: tl.conste
         cur = tl.where(ok & (sp == sh), el, tl.where(ok & (sp == sl), eh, cur))
         per = tl.where(ok & (sp == sh), vl, tl.where(ok & (sp == sl), vh, per))
     tl.store(out_ptr + real, cur, mask=valid)
-    # source table in the padded space, translated to real slot indices
-    eq = orig[None, :] == cur[:, None]
-    srcp = tl.min(tl.where(eq, sp[None, :], R * SPP), axis=1)
-    srcr = (srcp // SPP) * SPR + (srcp % SPP)
-    tl.store(src_ptr + real, tl.where(cur == orig, -1, srcr), mask=valid)
+    # source table over real slot indices (pads masked out); every expert has a home, so the sentinel never lands
+    tl.store(src_ptr + real, _src_table(orig, cur, real, valid, pos_ptr, R * SPR, E=E), mask=valid)
 
 
 class GpuMover:
@@ -495,6 +508,8 @@ class GpuMover:
         self.pflag_off4 = [fl + t for t in range(self.L)]
         self.dflag_off4 = [fl + self.L + t for t in range(self.L)]
         self.load_glob = torch.zeros(self.L, self.E, device=device)           # gathered global load per layer
+        self.scratch = torch.empty(max(self.P, self.e_pow2), dtype=torch.int32, device=device)   # planner source-table scratch [E]
+        self.map_eb = max(1, min(self.E, 16384 // self.maxr_pow2))          # experts per chunk in map_update (tile <= 16k)
         self.err = torch.zeros(1, dtype=torch.int32, device=device)          # flag waits that hit MAX_SPIN
         self.issued_seq = [0] * self.L
         self._err_check = 0
@@ -554,13 +569,13 @@ class GpuMover:
         out = torch.empty_like(self.new_map[t]); src = torch.empty_like(self.src[t])
         zero = torch.zeros(self.E, device=cur.device)
         if self.policy == "replicate" and self.RR > 0:
-            replicate_plan_kernel[(1,)](zero, cur, out, src, 1.0, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
+            replicate_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
         elif self.policy == "lpt":
-            lpt_plan_kernel[(1,)](zero, cur, out, src, 1.0, R=self.world, P=self.P, SPR=self.spr)
+            lpt_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, R=self.world, P=self.P, SPR=self.spr)
         elif self.policy in ("bestpair", "replicate"):
-            bestpair_plan_kernel[(1,)](zero, cur, out, src, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+            bestpair_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         else:
-            swap_plan_kernel[(1,)](zero, cur, out, src, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+            swap_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         src.fill_(-1); out.copy_(cur)                       # thr=1 > total 0 -> no-op plan; make it explicit
         st = self.stage[0]
         if self.sync == "fabric":
@@ -582,7 +597,7 @@ class GpuMover:
                 src, self.stage_ptrs[0], self.w_ptrs[t], self.row4_t, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
             ms = self.model_state; l2p = ms.logical_to_physical_map[t]
             map_update_kernel[(1,)](out, ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
-                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2)
+                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
         torch.cuda.synchronize()
         logger.info("GPU mover: kernels compiled/warm in %.1f s", _t.time() - t0)
 
@@ -633,13 +648,13 @@ class GpuMover:
                             float((load_gpu * ar).sum()), flags, [round(r) for r in remote], int(self.err))
         e1 = self._tick("plan")
         if self.policy == "replicate" and self.RR > 0:
-            replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
+            replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
         elif self.policy == "lpt":
-            lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, R=self.world, P=self.P, SPR=self.spr)
+            lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, R=self.world, P=self.P, SPR=self.spr)
         elif self.policy in ("bestpair", "replicate"):
-            bestpair_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+            bestpair_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         else:
-            swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+            swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
         self._tock(e1)
         if self.stats:
             self.st_changed += (src >= 0).sum()
@@ -700,7 +715,7 @@ class GpuMover:
             ms = self.model_state
             l2p = ms.logical_to_physical_map[t]
             map_update_kernel[(1,)](self.new_map[t], ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
-                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2)
+                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
         else:
             for j, b in enumerate(self.bases[t]):
                 row4 = self.row_bytes[j] // 4
