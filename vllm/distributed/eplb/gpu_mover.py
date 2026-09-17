@@ -320,6 +320,48 @@ def wait_flags_kernel(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R: tl.con
 @triton.jit
 def _map_update_body(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
                      SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr):
+    """p2l[:] = row; l2p[e, 0..cnt[e]) = the slots holding e in ascending slot order; cnt[e]. The replica index
+    of a slot is the number of EARLIER slots holding the same expert, computed by chunked [SB, PB] comparisons
+    over the padded slot space: deterministic and identical on every rank with no atomics and no sort.
+    (The previous form -- one atomic_add per slot then a per-expert tl.sort over an [EB, MAXR_POW2] tile in this
+    single CTA -- cost 1.2 ms/layer at E=512, EP64 with a redundant slot: 48 ms/forward on Nemotron-3 Super,
+    job 772998. Kept as _map_update_body_sort.)"""
+    sp = tl.arange(0, R * SPP)
+    j = sp % SPP
+    valid = j < SPR
+    real = (sp // SPP) * SPR + j
+    experts = tl.arange(0, E)
+    ks = tl.arange(0, MAXR_POW2)
+    kmask = ks[None, :] < L2P_STRIDE
+    row = tl.load(row_ptr + real, mask=valid, other=-1)
+    tl.store(p2l_ptr + real, row, mask=valid)
+    tl.store(cnt_ptr + experts, tl.zeros([E], tl.int32))
+    for e0 in range(0, E, EB):
+        base = (e0 + tl.arange(0, EB)).to(tl.int64)[:, None] * L2P_STRIDE
+        tl.store(l2p_ptr + base + ks[None, :], tl.full([EB, MAXR_POW2], -1, tl.int32), mask=kmask)
+    tl.debug_barrier()
+    SB: tl.constexpr = 64
+    PB: tl.constexpr = 256
+    for s0 in range(0, R * SPP, SB):
+        sc = s0 + tl.arange(0, SB)
+        vc = (sc < R * SPP) & ((sc % SPP) < SPR)
+        realc = (sc // SPP) * SPR + sc % SPP
+        rc = tl.load(row_ptr + realc, mask=vc, other=-1)
+        k = tl.zeros([SB], tl.int32)
+        for b0 in range(0, R * SPP, PB):
+            sb = b0 + tl.arange(0, PB)
+            vb = (sb < R * SPP) & ((sb % SPP) < SPR)
+            rb = tl.load(row_ptr + ((sb // SPP) * SPR + sb % SPP), mask=vb, other=-2)
+            k += tl.sum(tl.where((rb[None, :] == rc[:, None]) & (sb[None, :] < sc[:, None]), 1, 0), axis=1)
+        ok = vc & (rc >= 0)
+        tl.store(l2p_ptr + rc.to(tl.int64) * L2P_STRIDE + k, realc, mask=ok)
+        tl.atomic_max(cnt_ptr + rc, k + 1, mask=ok)
+
+
+@triton.jit
+def _map_update_body_sort(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
+                          SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr):
+    """Previous form (atomic_add positions + per-expert sort); superseded by _map_update_body, kept for reference."""
     sp = tl.arange(0, R * SPP)
     j = sp % SPP
     valid = j < SPR
@@ -393,10 +435,12 @@ def replicate_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps
         e_sel = tl.min(tl.where(prl == mx, experts, E), axis=0)
         le = tl.sum(tl.where(experts == e_sel, load, 0.0), axis=0)
         re = tl.sum(tl.where(experts == e_sel, reps, 0), axis=0)
-        onrank = srank[None, :] == ranks[:, None]                                        # [R, R*SPP]
-        holds = tl.sum(tl.where(onrank & (cur[None, :] == e_sel), 1, 0), axis=1)         # [R]
-        free = tl.sum(tl.where(onrank & (cur[None, :] == -1), 1, 0), axis=1)             # [R]
-        rl = tl.sum(tl.where(onrank, per[None, :], 0.0), axis=1)                         # [R]
+        # per-rank reductions on the [R, SPP] view (the [R, R*SPP] one-hot form cost 0.29 ms/layer at EP64, E=512)
+        cur2 = tl.reshape(cur, [R, SPP])
+        per2 = tl.reshape(per, [R, SPP])
+        holds = tl.sum(tl.where(cur2 == e_sel, 1, 0), axis=1)                            # [R]
+        free = tl.sum(tl.where(cur2 == -1, 1, 0), axis=1)                                # [R]
+        rl = tl.sum(per2, axis=1)                                                        # [R]
         cand = tl.where((holds == 0) & (free > 0), rl, float("inf"))
         mn = tl.min(cand, axis=0)
         nocand = mn == float("inf")
