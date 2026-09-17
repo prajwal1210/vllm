@@ -224,11 +224,15 @@ def apply_all_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank, SPR: tl.con
 @triton.jit(do_not_specialize=["seq"])
 def apply_fused_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank, view_ptr, rank_stride4, flag_off4, seq, err_ptr,
                        row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr, SPP: tl.constexpr,
-                       E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr, MAX_SPIN: tl.constexpr, BLOCK: tl.constexpr):
-    """One launch for the whole apply step: every CTA first waits for all ranks' pulled flags (the pulls that read
-    my old rows are done), then copies its staged chunk into the weights; CTA (0, 0, 0) additionally flips the
-    layer's maps. Replaces wait_flags + apply_all + map_update (3 launches) on the host-bound critical path."""
-    _wait_flags_body(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R, MAX_SPIN)
+                       E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr, MAX_SPIN: tl.constexpr, BLOCK: tl.constexpr,
+                       WAIT: tl.constexpr):
+    """Apply step in one launch: copy the staged chunks into the weights; CTA (0, 0, 0) additionally flips the
+    layer's maps (replaces apply_all + map_update). WAIT=1 also polls all ranks' pulled flags in EVERY CTA first
+    (one launch for wait + apply + map). Measured on Nemotron-3 Super EP16 (769086): the per-CTA polling costs
+    ~+40 ms/forward (~21k CTAs x R remote acquire loads per layer), so the default is WAIT=0 behind a separate
+    one-CTA wait_flags_kernel (2 launches instead of 3)."""
+    if WAIT:
+        _wait_flags_body(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R, MAX_SPIN)
     j = tl.program_id(0); m = tl.program_id(1); c = tl.program_id(2)
     s = tl.load(src_ptr + my_rank * SPR + m)
     row4 = tl.load(row4_ptr + j)
@@ -570,7 +574,8 @@ class GpuMover:
         self.dist = dist
         import atexit; atexit.register(self.dump)
         self.fused = os.environ.get("VLLM_PROACTIVE_GPU_FUSED", "1") == "1"
-        self.fused_apply = os.environ.get("VLLM_PROACTIVE_FUSED_APPLY", "1") == "1"     # wait + apply + map update in one launch
+        self.fused_apply = int(os.environ.get("VLLM_PROACTIVE_FUSED_APPLY", "2"))     # 0 off; 1 wait+apply+map in one launch (wait in every CTA);
+                                                                                # 2 one-CTA wait launch + fused apply+map (default)
         nt = len(self.bases[0])
         self.row4_t = torch.tensor([r // 4 for r in self.row_bytes], dtype=torch.int32, device=device)
         self.off4_t = [torch.tensor([(Li * self.layer_bytes + self.off_j[j]) // 4 for j in range(nt)], dtype=torch.int64, device=device) for Li in range(self.L)]
@@ -641,7 +646,8 @@ class GpuMover:
                 apply_fused_kernel[(len(st), self.spr, self.max_chunks)](
                     src, self.stage_ptrs[0], self.w_ptrs[t], self.row4_t, self.rank, self.view32, self.rank_stride4, self.dflag_off4[t], 1, self.err,
                     out, ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t], l2p.stride(0),
-                    R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb, MAX_SPIN=self.MAX_SPIN, BLOCK=self.BLOCK)
+                    R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb, MAX_SPIN=self.MAX_SPIN, BLOCK=self.BLOCK,
+                    WAIT=self.fused_apply == 1)
         torch.cuda.synchronize()
         logger.info("GPU mover: kernels compiled/warm in %.1f s", _t.time() - t0)
 
@@ -752,12 +758,15 @@ class GpuMover:
         if self.sync == "fabric" and self.fused and self.fused_apply:
             self._tock(e0); e1 = self._tick("apply")
             st = self.stage[t % self.nbuf]; ms = self.model_state; l2p = ms.logical_to_physical_map[t]
+            if self.fused_apply != 1:
+                wait_flags_kernel[(1,)](self.view32, self.rank_stride4, self.dflag_off4[t], self.issued_seq[t], self.err,
+                                        R=self.world, MAX_SPIN=self.MAX_SPIN)
             apply_fused_kernel[(len(st), self.spr, self.max_chunks)](
                 self.src[t], self.stage_ptrs[t % self.nbuf], self.w_ptrs[t], self.row4_t, self.rank,
                 self.view32, self.rank_stride4, self.dflag_off4[t], self.issued_seq[t], self.err,
                 self.new_map[t], ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t], l2p.stride(0),
                 R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb,
-                MAX_SPIN=self.MAX_SPIN, BLOCK=self.BLOCK)
+                MAX_SPIN=self.MAX_SPIN, BLOCK=self.BLOCK, WAIT=self.fused_apply == 1)
             self._tock(e1)
             self.issued[t] = False
             if self.timing: self._thost["apply"] += time.perf_counter() - th0
