@@ -119,6 +119,43 @@ if _HAS_TRITON:
             x = tl.where(eoffs[None, :] == idx[:, None], -float("inf"), x)
 
 
+if _HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _predict_tail_kernel(h_ptr, lg_ptr, bias_ptr, load_ptr, n_rows, eps,
+                             H: tl.constexpr, E: tl.constexpr, K: tl.constexpr, HAS_BIAS: tl.constexpr,
+                             SIGMOID: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_H: tl.constexpr):
+        """Fused predictor tail (live path): from the router GEMM output lg = h @ M and the residual h, compute
+        rinv = 1/rms(h) per row, scale, add the next router's bias (or sigmoid(scaled) + bias), take the top-K
+        experts per row and accumulate the predicted load histogram with atomics. Replaces norm + 6 elementwise
+        + top-k + scatter_add (9 launches per layer) with one; the load buffer must be zero on entry (the publish
+        kernel re-zeroes it after copying)."""
+        pid = tl.program_id(0)
+        rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+        rmask = rows < n_rows
+        eoffs = tl.arange(0, BLOCK_E)
+        emask = eoffs < E
+        x = tl.load(lg_ptr + rows[:, None] * E + eoffs[None, :], mask=rmask[:, None] & emask[None, :],
+                    other=-float("inf")).to(tl.float32)
+        if HAS_BIAS or SIGMOID:
+            ss = tl.zeros([BLOCK_M], tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                hoffs = h0 + tl.arange(0, BLOCK_H)
+                hv = tl.load(h_ptr + rows[:, None] * H + hoffs[None, :], mask=rmask[:, None] & (hoffs[None, :] < H),
+                             other=0.0).to(tl.float32)
+                ss += tl.sum(hv * hv, axis=1)
+            rinv = tl.rsqrt(ss / H + eps)
+            x = x * rinv[:, None]
+            if SIGMOID:
+                x = tl.sigmoid(x)
+            b = tl.load(bias_ptr + eoffs, mask=emask, other=0.0).to(tl.float32)
+            x = tl.where(emask[None, :], x + b[None, :], -float("inf"))
+        for k in range(K):
+            idx = tl.argmax(x, axis=1)
+            tl.atomic_add(load_ptr + idx, 1.0, mask=rmask)
+            x = tl.where(eoffs[None, :] == idx[:, None], -float("inf"), x)
+
+
 # OFFLINE-tuned configs (experiments/dv_autotune_offline.py, A100; regenerate per
 # GPU). Plain bucket lookup -> shape-adaptive, NO @triton.autotune runtime re-tune.
 def _savez_atomic(path: str, **arrays) -> None:
@@ -463,6 +500,16 @@ class DefaultVectorHarness:
                 for dt in (torch.float32, torch.bfloat16):
                     _route_topk(torch.zeros(n, self.num_experts, device=device, dtype=dt), self.top_k,
                                 renormalize=False, out=self._topk_out(n, device))
+            # fused tail for every (bias / sigmoid) combination the wired layers use
+            H = next(iter(self.gate.values())).weight.shape[1] if self.gate else None
+            if H is not None:
+                e_pow2 = 1
+                while e_pow2 < self.num_experts: e_pow2 *= 2
+                hz = torch.zeros(64, H, device=device, dtype=torch.bfloat16); lz = torch.zeros(64, self.num_experts, device=device, dtype=torch.bfloat16)
+                bz = torch.zeros(self.num_experts, device=device); ld = torch.zeros(self.num_experts, device=device)
+                for hb, sg in {(self.next_bias.get(l) is not None or self.next_scoring.get(l) == "sigmoid", self.next_scoring.get(l) == "sigmoid") for l in self.next_norm}:
+                    _predict_tail_kernel[(4,)](hz, lz, bz, ld, 64, 1e-5, H=H, E=self.num_experts, K=self.top_k, HAS_BIAS=hb, SIGMOID=sg,
+                                               BLOCK_M=16, BLOCK_E=e_pow2, BLOCK_H=512, num_warps=4)
             torch.cuda.synchronize()
         except Exception as ex:  # noqa: BLE001
             logger.warning("DV predictor warm-up skipped: %r", ex)
@@ -634,6 +681,23 @@ class DefaultVectorHarness:
         ``logits_n = rinv·(x@M) + bias``, rinv from the residual ``h``. Returns ids."""
         M = self._ensure_M(layer_idx, h_resid)
         logits_n = torch.matmul(h_resid, M, out=self._work_view("lg", h_resid.shape[0], M.shape[1], M.dtype, h_resid.device))  # x@M
+        if (_HAS_TRITON and getattr(self, "gpu_publish", None) is not None and self.scheme != "default_vector"
+                and os.environ.get("VLLM_PROACTIVE_FUSED_TAIL", "1") == "1"):
+            # GPU-mover live path: one fused kernel for scale + bias + top-k + histogram (load buffer is zero on
+            # entry: publish re-zeroes it), then publish. 3 launches per layer instead of 11.
+            T, E = logits_n.shape
+            load = self._load_bufs.get(layer_idx + 1)
+            if load is None or load.device != h_resid.device:
+                load = torch.zeros(self.num_experts, device=h_resid.device, dtype=torch.float32); self._load_bufs[layer_idx + 1] = load
+            sig = self.next_scoring.get(layer_idx) == "sigmoid"
+            bias = self.next_score_bias.get(layer_idx) if sig else self.next_bias.get(layer_idx)
+            e_pow2 = 1
+            while e_pow2 < E: e_pow2 *= 2
+            _predict_tail_kernel[(triton.cdiv(T, 16),)](
+                h_resid, logits_n, bias if bias is not None else logits_n, load, T, float(self.next_norm_eps.get(layer_idx, 1e-5)),
+                H=h_resid.shape[1], E=E, K=self.top_k, HAS_BIAS=bias is not None, SIGMOID=sig, BLOCK_M=16, BLOCK_E=e_pow2, BLOCK_H=512, num_warps=4)
+            self.pred_load_by_layer[layer_idx + 1] = load
+            return None
         if self.scheme == "default_vector" and logits is not None:
             w, ids = _route_topk(logits, self.top_k, renormalize=self.renormalize)
             W = self._scatter_w(w, ids, h_resid)

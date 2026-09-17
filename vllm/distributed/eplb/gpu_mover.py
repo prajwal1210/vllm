@@ -221,6 +221,27 @@ def apply_all_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank, SPR: tl.con
     tl.store(wp + m.to(tl.int64) * row4 + idx, v, mask=mask)
 
 
+@triton.jit(do_not_specialize=["seq"])
+def apply_fused_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank, view_ptr, rank_stride4, flag_off4, seq, err_ptr,
+                       row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr, SPP: tl.constexpr,
+                       E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr, MAX_SPIN: tl.constexpr, BLOCK: tl.constexpr):
+    """One launch for the whole apply step: every CTA first waits for all ranks' pulled flags (the pulls that read
+    my old rows are done), then copies its staged chunk into the weights; CTA (0, 0, 0) additionally flips the
+    layer's maps. Replaces wait_flags + apply_all + map_update (3 launches) on the host-bound critical path."""
+    _wait_flags_body(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R, MAX_SPIN)
+    j = tl.program_id(0); m = tl.program_id(1); c = tl.program_id(2)
+    s = tl.load(src_ptr + my_rank * SPR + m)
+    row4 = tl.load(row4_ptr + j)
+    idx = c * BLOCK + tl.arange(0, BLOCK)
+    mask = (idx < row4) & (s >= 0)
+    sp = tl.load(stage_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
+    wp = tl.load(w_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
+    v = tl.load(sp + m.to(tl.int64) * row4 + idx, mask=mask, other=0)
+    tl.store(wp + m.to(tl.int64) * row4 + idx, v, mask=mask)
+    if (j == 0) & (m == 0) & (c == 0):
+        _map_update_body(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R, SPR, SPP, E, MAXR_POW2, EB)
+
+
 # ------------------------------------------------------------------ fabric flags ----------
 # Cross-rank synchronization without NCCL. Per (rank, layer) int32 flags and the per-layer
 # predicted-load vectors live in the same symmetric fabric allocation as the weights: a rank
@@ -239,6 +260,7 @@ def publish_pred_kernel(load_ptr, view_ptr, my_rank, rank_stride4, pred_off4, fl
     base = my_rank.to(tl.int64) * rank_stride4
     pp = (view_ptr + base + pred_off4).to(tl.pointer_type(tl.float32), bitcast=True)
     tl.store(pp + i, v, mask=m)
+    tl.store(load_ptr + i, tl.zeros([E_POW2], tl.float32), mask=m)      # ready for the next pass's fused histogram
     tl.debug_barrier()
     tl.atomic_xchg(view_ptr + base + flag_off4, seq, sem="release", scope="sys")
 
@@ -272,9 +294,8 @@ def set_flag_kernel(view_ptr, my_rank, rank_stride4, flag_off4, seq):
     tl.atomic_xchg(view_ptr + my_rank.to(tl.int64) * rank_stride4 + flag_off4, seq, sem="release", scope="sys")
 
 
-@triton.jit(do_not_specialize=["seq"])
-def wait_flags_kernel(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R: tl.constexpr, MAX_SPIN: tl.constexpr):
-    """Spin until every rank's flag for this layer reads seq (all ranks' pulls of the layer are done)."""
+@triton.jit
+def _wait_flags_body(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R: tl.constexpr, MAX_SPIN: tl.constexpr):
     for q in range(R):
         fp = view_ptr + q.to(tl.int64) * rank_stride4 + flag_off4
         f = tl.atomic_add(fp, 0, sem="acquire", scope="sys")
@@ -286,14 +307,15 @@ def wait_flags_kernel(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R: tl.con
             tl.atomic_add(err_ptr, 1)
 
 
+@triton.jit(do_not_specialize=["seq"])
+def wait_flags_kernel(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R: tl.constexpr, MAX_SPIN: tl.constexpr):
+    """Spin until every rank's flag for this layer reads seq (all ranks' pulls of the layer are done)."""
+    _wait_flags_body(view_ptr, rank_stride4, flag_off4, seq, err_ptr, R, MAX_SPIN)
+
+
 @triton.jit
-def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
-                      SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr):
-    """Fused per-layer map flip with replicas: p2l[:] = row; l2p[e, 0..cnt[e]) = the slots holding e in
-    ascending order (identical on every rank), the rest -1; cnt[e]. O(P + E x MAXR): counts and positions
-    come from one atomic_add per slot, then each expert's <= MAXR slots are sorted. The [E, MAXR_POW2] work
-    runs in chunks of EB experts so the sort tile stays small (512 experts x 128 slots exceeded shared memory).
-    Slots run over a padded R x SPP space; pads are masked and never stored."""
+def _map_update_body(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
+                     SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr):
     sp = tl.arange(0, R * SPP)
     j = sp % SPP
     valid = j < SPR
@@ -319,6 +341,17 @@ def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.cons
         t = tl.sort(t, dim=1)
         t = tl.where(t == 2147483647, -1, t)
         tl.store(l2p_ptr + base + ks[None, :], t, mask=kmask)
+
+
+@triton.jit
+def map_update_kernel(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R: tl.constexpr, SPR: tl.constexpr,
+                      SPP: tl.constexpr, E: tl.constexpr, MAXR_POW2: tl.constexpr, EB: tl.constexpr):
+    """Fused per-layer map flip with replicas: p2l[:] = row; l2p[e, 0..cnt[e]) = the slots holding e in
+    ascending order (identical on every rank), the rest -1; cnt[e]. O(P + E x MAXR): counts and positions
+    come from one atomic_add per slot, then each expert's <= MAXR slots are sorted. The [E, MAXR_POW2] work
+    runs in chunks of EB experts so the sort tile stays small (512 experts x 128 slots exceeded shared memory).
+    Slots run over a padded R x SPP space; pads are masked and never stored."""
+    _map_update_body(row_ptr, p2l_ptr, l2p_ptr, cnt_ptr, L2P_STRIDE, R, SPR, SPP, E, MAXR_POW2, EB)
 
 
 @triton.jit
@@ -537,6 +570,7 @@ class GpuMover:
         self.dist = dist
         import atexit; atexit.register(self.dump)
         self.fused = os.environ.get("VLLM_PROACTIVE_GPU_FUSED", "1") == "1"
+        self.fused_apply = os.environ.get("VLLM_PROACTIVE_FUSED_APPLY", "1") == "1"     # wait + apply + map update in one launch
         nt = len(self.bases[0])
         self.row4_t = torch.tensor([r // 4 for r in self.row_bytes], dtype=torch.int32, device=device)
         self.off4_t = [torch.tensor([(Li * self.layer_bytes + self.off_j[j]) // 4 for j in range(nt)], dtype=torch.int64, device=device) for Li in range(self.L)]
@@ -602,6 +636,12 @@ class GpuMover:
             ms = self.model_state; l2p = ms.logical_to_physical_map[t]
             map_update_kernel[(1,)](out, ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
                                     l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
+            if self.sync == "fabric":
+                # fused apply (waits on the pulled flags = seq 1, set above in warm-up)
+                apply_fused_kernel[(len(st), self.spr, self.max_chunks)](
+                    src, self.stage_ptrs[0], self.w_ptrs[t], self.row4_t, self.rank, self.view32, self.rank_stride4, self.dflag_off4[t], 1, self.err,
+                    out, ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t], l2p.stride(0),
+                    R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb, MAX_SPIN=self.MAX_SPIN, BLOCK=self.BLOCK)
         torch.cuda.synchronize()
         logger.info("GPU mover: kernels compiled/warm in %.1f s", _t.time() - t0)
 
@@ -618,14 +658,17 @@ class GpuMover:
         if load.dtype != torch.float32 or not load.is_contiguous():
             load = load.float().contiguous()
         sq = self.seq_fn() if seq is None else seq
+        if self._dbg and self.rank == 0 and t == 5 and self._dbg_n < 24:
+            torch.cuda.synchronize(); ar = torch.arange(self.E, device=load.device, dtype=torch.float32)
+            _dbg_sum, _dbg_chk = float(load.sum()), float((load * ar).sum())
         publish_pred_kernel[(1,)](load, self.view32, self.rank, self.rank_stride4, self.pred_off4[t], self.pflag_off4[t],
                                   sq, E=self.E, E_POW2=self.e_pow2)
         if self._dbg and self.rank == 0 and t == 5 and self._dbg_n < 24:
             torch.cuda.synchronize()
             ar = torch.arange(self.E, device=load.device, dtype=torch.float32)
             mine = self.view32[self.rank, self.pred_off4[t]:self.pred_off4[t] + self.E].view(torch.float32)
-            logger.info("DBG publish L%d seq=%d local sum=%.0f chk=%.0f slot chk=%.0f flag=%d", t, sq, float(load.sum()),
-                        float((load * ar).sum()), float((mine * ar).sum()), int(self.view32[self.rank, self.pflag_off4[t]]))
+            logger.info("DBG publish L%d seq=%d local sum=%.0f chk=%.0f slot chk=%.0f flag=%d", t, sq, _dbg_sum,
+                        _dbg_chk, float((mine * ar).sum()), int(self.view32[self.rank, self.pflag_off4[t]]))
 
     def issue(self, t: int, load_gpu: torch.Tensor) -> None:
         """Plan layer t on the GPU from the global predicted load and pull its incoming
@@ -706,6 +749,19 @@ class GpuMover:
         th0 = time.perf_counter() if self.timing else 0.0
         e0 = self._tick("wait")
         torch.cuda.current_stream().wait_event(self.done[t])
+        if self.sync == "fabric" and self.fused and self.fused_apply:
+            self._tock(e0); e1 = self._tick("apply")
+            st = self.stage[t % self.nbuf]; ms = self.model_state; l2p = ms.logical_to_physical_map[t]
+            apply_fused_kernel[(len(st), self.spr, self.max_chunks)](
+                self.src[t], self.stage_ptrs[t % self.nbuf], self.w_ptrs[t], self.row4_t, self.rank,
+                self.view32, self.rank_stride4, self.dflag_off4[t], self.issued_seq[t], self.err,
+                self.new_map[t], ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t], l2p.stride(0),
+                R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb,
+                MAX_SPIN=self.MAX_SPIN, BLOCK=self.BLOCK)
+            self._tock(e1)
+            self.issued[t] = False
+            if self.timing: self._thost["apply"] += time.perf_counter() - th0
+            return
         if self.sync == "fabric":
             # every rank has pulled layer t (nobody still reads my old rows) before I overwrite them
             wait_flags_kernel[(1,)](self.view32, self.rank_stride4, self.dflag_off4[t], self.issued_seq[t], self.err,
