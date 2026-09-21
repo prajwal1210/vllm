@@ -48,19 +48,26 @@ def set_force_straggler(*args) -> None:
 
 
 def _fs_rank_pattern(R: int, S: float, device) -> torch.Tensor:
-    """Position -> rank pattern with period _FS_PERIOD: the first round(S/R * P)
-    positions go to rank 0 (hot), the rest cycle over ranks 1..R-1."""
+    """Position -> rank pattern with period _FS_PERIOD: a fraction S/R of the positions go to rank 0
+    (hot), the rest cycle over ranks 1..R-1. Hot positions are spread EVENLY over the period
+    (Bresenham), so the hot fraction holds for any prefix of the period. (The earlier form put all
+    hot positions at the START of the period, which was right only when a forward covers whole
+    periods, e.g. prefill with >= 4096 assignments per rank; a 128-token decode step uses 512
+    positions and S=1 then sent HALF of every rank's assignments to rank 0 -- effective S = R/2,
+    and S >= 2 sent everything to rank 0. Found 2026-09-21, jobs 815308/815368.)"""
     key = (R, round(S, 4), device)
     pat = _FS_PATTERN_CACHE.get(key)
     if pat is None:
         P = _FS_PERIOD
         f = min(max(S / R, 1.0 / R), 1.0)
-        n_hot = int(round(f * P))
-        pat_np = [0] * n_hot
-        if R > 1:
-            pat_np += [1 + (i % (R - 1)) for i in range(P - n_hot)]
-        else:
-            pat_np += [0] * (P - n_hot)
+        pat_np = []
+        n_cold = 0
+        for pos in range(P):
+            if int((pos + 1) * f) > int(pos * f):      # evenly spread hot positions
+                pat_np.append(0)
+            else:
+                pat_np.append(1 + (n_cold % (R - 1)) if R > 1 else 0)
+                n_cold += 1
         pat = torch.tensor(pat_np, device=device, dtype=torch.long)
         _FS_PATTERN_CACHE[key] = pat
     return pat
