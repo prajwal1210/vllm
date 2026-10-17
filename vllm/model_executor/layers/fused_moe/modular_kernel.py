@@ -61,6 +61,12 @@ def moeinf_arm():
     _moeinf_last_kernel_ms = None
 
 
+# MoEInf folded controller (VLLM_PROACTIVE_FOLD=1): called once per MoE layer right after the dispatch
+# (_prepare) is enqueued and before the expert GEMM -- in stream order "every rank has reached this layer's
+# all-to-all", which is the barrier the controller rides on. Set by EplbState; None otherwise.
+_moeinf_post_dispatch = None
+
+
 def moeinf_read():
     """Kernel-only GEMM ms from the most recent apply (None if not timed)."""
     return _moeinf_last_kernel_ms
@@ -1531,6 +1537,10 @@ class FusedMoEKernelModularImpl:
             expert_map,
             apply_router_weight_on_input,
         )
+        if _moeinf_post_dispatch is not None and not (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        ):
+            _moeinf_post_dispatch()
 
         # Stash the original unquantized hidden states on the LoRA context
         # so apply_w13_lora sees correct-magnitude activations instead of

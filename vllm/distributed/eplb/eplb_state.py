@@ -838,6 +838,14 @@ class EplbState:
                 )
                 if self._gpu.sync == "fabric":
                     _h.gpu_publish = self._gpu.publish     # predictor publishes its local load instead of all-reducing
+                # VLLM_PROACTIVE_FOLD=1: ride the model's all-to-all instead of separate cross-rank waits (see
+                # _fold_post_dispatch). Needs fabric sync (the gather reads the published vectors).
+                self._fold = os.environ.get("VLLM_PROACTIVE_FOLD", "0") == "1" and self._gpu.sync == "fabric"
+                self._fold_pending = None
+                if self._fold:
+                    from vllm.model_executor.layers.fused_moe import modular_kernel as _mk
+                    _mk._moeinf_post_dispatch = self._fold_post_dispatch
+                    logger.info("MoEInf folded controller ON: map flip pre-router, weight copy + next-layer gather/plan/pull post-dispatch")
                 if hasattr(_h, "warmup"):
                     _h.warmup(self.device)
 
@@ -1506,6 +1514,13 @@ class EplbState:
                                 [t for t in range(len(g.issued)) if g.issued[t]][:6])
             if not self._gpu_gate_run:
                 return
+        if self._fold:
+            # Folded ordering: pre-router = wait for my own pulls of this layer + flip its map; the weight copy and
+            # the next layer's gather/plan/pull run after this layer's dispatch (_fold_post_dispatch).
+            with torch.profiler.record_function(f"moeinf/fold_map L{layer_idx}"):
+                g.apply_map(layer_idx, upd)
+            self._fold_pending = layer_idx
+            return
         with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):
             g.apply(layer_idx, upd)
         if os.environ.get("VLLM_PROACTIVE_DEBUG", "0") == "2":
@@ -1525,6 +1540,30 @@ class EplbState:
                         g.issue(t, load)
                     if os.environ.get("VLLM_PROACTIVE_DEBUG", "0") == "2":
                         logger.info("DBG pass %d L%d: issued L%d", self.pass_counter, layer_idx, t)
+
+    _fold = False
+    _fold_pending = None
+
+    def _fold_post_dispatch(self) -> None:
+        """Called by the modular kernel right after a MoE layer's dispatch is enqueued (VLLM_PROACTIVE_FOLD=1). Every
+        rank is past this layer's all-to-all in stream order, so (a) every rank finished its own pulls of this layer
+        -> copy my staged weights now, and (b) every rank already published load(layer+lead) (the predictor runs
+        before the MoE) -> the gather finds all flags set and is a plain local sum; plan and pull the next layer."""
+        layer_idx = self._fold_pending
+        if layer_idx is None:
+            return
+        self._fold_pending = None
+        g = self._gpu
+        with torch.profiler.record_function(f"moeinf/fold_apply L{layer_idx}"):
+            g.apply_weights(layer_idx)
+        lead = int(os.environ.get("VLLM_PROACTIVE_GPU_LEAD", "2"))
+        n_layers = next(iter(self.model_states.values())).model.num_moe_layers
+        for t in ([layer_idx + lead] if layer_idx > 0 else list(range(1, lead + 1))):
+            if t < n_layers and not g.issued[t]:
+                load = self.predictor.harness.pred_load_by_layer.get(t)
+                if load is not None and load.is_cuda:
+                    with torch.profiler.record_function(f"moeinf/fold_issue L{t}"):
+                        g.issue(t, load)
 
     def _compute_placement(self, model_state, source_layer: int, target_layer: int,
                            return_pred: bool = False):

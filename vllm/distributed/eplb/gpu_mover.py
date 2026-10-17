@@ -614,6 +614,7 @@ class GpuMover:
         self.src = torch.full((self.L, self.P), -1, dtype=torch.int32, device=device)
         self.done = [torch.cuda.Event() for _ in range(self.L)]
         self.issued = [False] * self.L
+        self.map_applied = [False] * self.L
         self.flag = torch.zeros(1, device=device)
         self.dist = dist
         import atexit; atexit.register(self.dump)
@@ -790,6 +791,38 @@ class GpuMover:
         self.issued[t] = True
         self.issued_seq[t] = seq
         if self.timing: self._thost["issue"] += time.perf_counter() - th0
+
+    def apply_map(self, t: int, update_maps) -> None:
+        """Folded ordering, pre-router half of apply(t): wait for MY OWN pulls of layer t (local event, no cross-rank
+        flag) and flip layer t's maps so the router/dispatch use the planned placement. The weights are copied later,
+        after the dispatch (apply_weights), when every rank has passed this layer's all-to-all and therefore finished
+        its own pulls -- nobody still reads my old rows."""
+        if not self.issued[t]:
+            return
+        torch.cuda.current_stream().wait_event(self.done[t])
+        ms = self.model_state; l2p = ms.logical_to_physical_map[t]
+        if self.fused:
+            map_update_kernel[(1,)](self.new_map[t], ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
+                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
+        else:
+            update_maps(t, self.new_map[t])
+        self.map_applied[t] = True
+
+    def apply_weights(self, t: int) -> None:
+        """Folded ordering, post-dispatch half of apply(t): copy the staged experts into layer t's weights."""
+        if not self.issued[t] or not self.map_applied[t]:
+            return
+        st = self.stage[t % self.nbuf]; src = self.src[t]
+        if self.fused:
+            apply_all_kernel[(len(st), self.spr, self.max_chunks)](
+                src, self.stage_ptrs[t % self.nbuf], self.w_ptrs[t], self.row4_t, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+        else:
+            for j, b in enumerate(self.bases[t]):
+                row4 = self.row_bytes[j] // 4
+                grid = (self.spr, triton.cdiv(row4, self.BLOCK))
+                apply_kernel[grid](src, st[j].reshape(-1).view(torch.int32), b.data.reshape(-1).view(torch.int32), row4, self.rank,
+                                   SPR=self.spr, BLOCK=self.BLOCK)
+        self.issued[t] = False; self.map_applied[t] = False
 
     def apply(self, t: int, update_maps) -> None:
         """At layer t's hook: wait for the pulls, write staging into the weights where the
