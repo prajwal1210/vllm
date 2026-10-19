@@ -155,8 +155,6 @@ if _HAS_TRITON:
             tl.atomic_add(load_ptr + idx, 1.0, mask=rmask)
             x = tl.where(eoffs[None, :] == idx[:, None], -float("inf"), x)
 
-    _predict_tail_kernel = predict_next_layer_load_kernel     # old name (tests, older scripts)
-
 
 # OFFLINE-tuned configs (experiments/dv_autotune_offline.py, A100; regenerate per
 # GPU). Plain bucket lookup -> shape-adaptive, NO @triton.autotune runtime re-tune.
@@ -683,13 +681,11 @@ class DefaultVectorHarness:
             load = torch.zeros(self.num_experts, device=h_resid.device, dtype=torch.float32); self._load_bufs[layer_idx + 1] = load
         sig = self.next_scoring.get(layer_idx) == "sigmoid"
         bias = self.next_score_bias.get(layer_idx) if sig else self.next_bias.get(layer_idx)
-        e_pow2 = 1
-        while e_pow2 < E: e_pow2 *= 2
         if getattr(load, "_moeinf_dirty", False):
             load.zero_()        # last forward's count was never consumed (layer not issued): reset before adding
         predict_next_layer_load_kernel[(triton.cdiv(T, 16),)](
             h_resid, logits_n, bias if bias is not None else logits_n, load, T, float(self.next_norm_eps.get(layer_idx, 1e-5)),
-            H=h_resid.shape[1], E=E, K=self.top_k, HAS_BIAS=bias is not None, SIGMOID=sig, BLOCK_M=16, BLOCK_E=e_pow2, BLOCK_H=512, num_warps=4)
+            H=h_resid.shape[1], E=E, K=self.top_k, HAS_BIAS=bias is not None, SIGMOID=sig, BLOCK_M=16, BLOCK_E=triton.next_power_of_2(E), BLOCK_H=512, num_warps=4)
         load._moeinf_dirty = True   # cleared by whoever zeroes it on the GPU (publish kernel, or the planner after the all-reduce)
         self.pred_load_by_layer[layer_idx + 1] = load
         return load

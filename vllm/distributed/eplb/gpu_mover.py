@@ -51,7 +51,7 @@ def _src_table(orig, cur, slots, valid, pos_ptr, sentinel, srcok, E: tl.constexp
 
 @triton.jit
 def swap_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps, K: tl.constexpr,
-                     R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
+                     R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr, zero_ptr=None, ZERO: tl.constexpr = False):
     """MinMove rule on GPU: up to K hottest-slot-on-busiest-rank <-> coldest-slot-on-emptiest-
     rank swaps on the predicted load; no-op when the predicted total is below thr (dummy pass)."""
     slots = tl.arange(0, P)
@@ -121,11 +121,13 @@ def bestpair_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps,
         cur = tl.where(ok & (slots == sh), el, tl.where(ok & (slots == sl), eh, cur))
     tl.store(out_ptr + slots, cur)
     tl.store(src_ptr + slots, _src_table(orig, cur, slots, slots >= 0, pos_ptr, P, slots >= 0, E=P))
+    if ZERO:    # one-shot load all-reduce: the predictor's local histogram was consumed -> reset it for the next forward
+        tl.store(zero_ptr + slots, tl.zeros([P], tl.float32))
 
 
 @triton.jit
 def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps,
-                    R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr):
+                    R: tl.constexpr, P: tl.constexpr, SPR: tl.constexpr, zero_ptr=None, ZERO: tl.constexpr = False):
     """Full capacity-balanced LPT re-placement on the predicted load; stay-put experts keep
     their slot, incoming ones fill freed slots. No-op below thr."""
     slots = tl.arange(0, P)
@@ -164,6 +166,8 @@ def lpt_plan_kernel(load_ptr, cur_ptr, out_ptr, src_ptr, pos_ptr, thr, eps,
     cur = tl.where((total >= thr) & (tl.max(rl0, axis=0) > (1.0 + eps) * (total / R)), new, orig)   # gain threshold
     tl.store(out_ptr + slots, cur)
     tl.store(src_ptr + slots, _src_table(orig, cur, slots, slots >= 0, pos_ptr, P, slots >= 0, E=P))
+    if ZERO:    # one-shot load all-reduce: the predictor's local histogram was consumed -> reset it for the next forward
+        tl.store(zero_ptr + slots, tl.zeros([P], tl.float32))
 
 
 # ------------------------------------------------------------------ copy kernels ---------
@@ -224,9 +228,6 @@ def copy_rebalance_experts_kernel(src_ptr, stage_ptrs, w_ptrs, row4_ptr, my_rank
     wp = tl.load(w_ptrs + j).to(tl.pointer_type(tl.int32), bitcast=True)
     v = tl.load(sp + m.to(tl.int64) * row4 + idx, mask=mask, other=0)
     tl.store(wp + m.to(tl.int64) * row4 + idx, v, mask=mask)
-
-
-apply_all_kernel = copy_rebalance_experts_kernel     # old name (tests, older scripts)
 
 
 @triton.jit(do_not_specialize=["seq"])
@@ -507,7 +508,7 @@ class GpuMover:
     MAX_SPIN = 1 << 28     # flag polls before a wait gives up and counts an error (minutes; a hang detector)
 
     def __init__(self, model, model_state, move_stream, move_group, nbuf: int, device,
-                 policy: str, swaps: int, thr_activations: float, seq_fn=None):
+                 policy: str, swaps: int, thr_activations: float, seq_fn=None, fold: bool = False):
         import torch.distributed as dist
         from flashinfer.comm.mapping import Mapping
         from flashinfer.comm.mnnvl import MnnvlConfig, MnnvlMemory
@@ -544,10 +545,11 @@ class GpuMover:
         #              sum; no flags. The planner zeroes the predictor's local buffer after the sum.
         self.load_ar = os.environ.get("VLLM_PROACTIVE_LOAD_AR", "flags")
         assert self.load_ar in ("flags", "oneshot"), self.load_ar
-        self._last_local = {}
         # VLLM_PROACTIVE_SIDE_PLAN=1 (folded ordering only): all-reduce + plan + map flip on the mover stream.
         self.side_plan = os.environ.get("VLLM_PROACTIVE_SIDE_PLAN", "0") == "1"
-        self.fold = False     # set by the EPLB state when VLLM_PROACTIVE_FOLD=1 (no pulled flags needed)
+        self.fold = fold      # folded ordering (VLLM_PROACTIVE_FOLD=1): the dispatch is the barrier, no pulled flags
+        if self.side_plan and not self.fold:
+            raise ValueError("VLLM_PROACTIVE_SIDE_PLAN=1 needs the folded ordering (VLLM_PROACTIVE_FOLD=1)")
         # pass sequence number for the flags: the predictor's pass counter (+2: warm-up uses 1, flags start
         # at 0). The predictor steps before this layer's pre-hook, so publish and issue agree within a pass.
         self.seq_fn = seq_fn if seq_fn is not None else (lambda: 1)
@@ -612,6 +614,7 @@ class GpuMover:
         self.pflag_off4 = [fl + t for t in range(self.L)]
         self.dflag_off4 = [fl + self.L + t for t in range(self.L)]
         self.load_glob = torch.zeros(self.L, self.E, device=device)           # gathered global load per layer
+        self._glob_rows = [self.load_glob[t].view(1, self.E) for t in range(self.L)]   # [1, E] all-reduce outputs
         if self.load_ar == "oneshot":
             assert self.sync == "fabric", "VLLM_PROACTIVE_LOAD_AR=oneshot needs the fabric sync"
             assert self.E % 4 == 0, "one-shot all-reduce packs 4 fp32 per thread"
@@ -648,11 +651,12 @@ class GpuMover:
         self.done = [torch.cuda.Event() for _ in range(self.L)]
         self.issued = [False] * self.L
         self.map_applied = [False] * self.L
-        self.map_on_side = [False] * self.L
         self.flag = torch.zeros(1, device=device)
         self.dist = dist
         import atexit; atexit.register(self.dump)
         self.fused = os.environ.get("VLLM_PROACTIVE_GPU_FUSED", "1") == "1"
+        if self.side_plan and not self.fused:
+            raise ValueError("VLLM_PROACTIVE_SIDE_PLAN=1 needs the fused kernels (VLLM_PROACTIVE_GPU_FUSED=1)")
         self.fused_apply = int(os.environ.get("VLLM_PROACTIVE_FUSED_APPLY", "2"))     # 0 off; 1 wait+apply+map in one launch (wait in every CTA);
                                                                                 # 2 one-CTA wait launch + fused apply+map (default)
         nt = len(self.bases[0])
@@ -690,14 +694,7 @@ class GpuMover:
         cur = self.model_state.physical_to_logical_map[t]
         out = torch.empty_like(self.new_map[t]); src = torch.empty_like(self.src[t])
         zero = torch.zeros(self.E, device=cur.device)
-        if self.policy == "replicate" and self.RR > 0:
-            replicate_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, self.eps, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E)
-        elif self.policy == "lpt":
-            lpt_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, self.eps, R=self.world, P=self.P, SPR=self.spr)
-        elif self.policy in ("bestpair", "replicate"):
-            bestpair_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
-        else:
-            swap_plan_kernel[(1,)](zero, cur, out, src, self.scratch, 1.0, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
+        self._plan(zero, cur, out, src, 1.0)
         src.fill_(-1); out.copy_(cur)                       # thr=1 > total 0 -> no-op plan; make it explicit
         st = self.stage[0]
         if self.sync == "fabric":
@@ -716,20 +713,12 @@ class GpuMover:
             # one-shot all-reduce of a known vector (rank+1 everywhere -> R(R+1)/2) proves the multicast path, then
             # compile the planner variant that zeroes the local buffer (no-op plan: thr=1 > total of a zero load)
             probe = torch.full((1, self.E), float(self.rank + 1), device=cur.device)
-            self._ar_fn(probe, self.ar_ws, False, self.load_glob[t].view(1, self.E), self._ar_one)
+            self._ar_fn(probe, self.ar_ws, False, self._glob_rows[t], self._ar_one)
             torch.cuda.synchronize()
             want = self.world * (self.world + 1) / 2
             assert bool((self.load_glob[t] == want).all()), f"one-shot all-reduce probe: got {self.load_glob[t][:4].tolist()} want {want}"
             self.load_glob[t].zero_(); probe.fill_(1.0)
-            o2 = torch.empty_like(out); s2 = torch.empty_like(src)
-            if self.policy == "replicate" and self.RR > 0:
-                replicate_plan_kernel[(1,)](zero, cur, o2, s2, self.scratch, 1.0, self.eps, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E,
-                                            zero_ptr=probe, ZERO=True)
-            elif self.policy in ("bestpair", "replicate"):
-                bestpair_plan_kernel[(1,)](zero, cur, o2, s2, self.scratch, 1.0, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr,
-                                           zero_ptr=probe, ZERO=True)
-            else:
-                probe.zero_()
+            self._plan(zero, cur, torch.empty_like(out), torch.empty_like(src), 1.0, zero_local=probe)
             torch.cuda.synchronize()
             assert float(probe.abs().sum()) == 0.0, "planner did not zero the local load"
             logger.info("GPU mover: one-shot load all-reduce ON (FlashInfer MNNVL multicast, R=%d, E=%d); probe sum OK", self.world, self.E)
@@ -738,9 +727,8 @@ class GpuMover:
                 src, self.view32, self.stage_ptrs[0], self.off4_t[t], self.row4_t, self.rank_stride4, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
             copy_rebalance_experts_kernel[(len(st), self.spr, self.max_chunks)](
                 src, self.stage_ptrs[0], self.w_ptrs[t], self.row4_t, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+            self._flip_map(t, out)
             ms = self.model_state; l2p = ms.logical_to_physical_map[t]
-            map_update_kernel[(1,)](out, ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
-                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
             if self.sync == "fabric":
                 # fused apply (waits on the pulled flags = seq 1, set above in warm-up)
                 apply_fused_kernel[(len(st), self.spr, self.max_chunks)](
@@ -750,6 +738,49 @@ class GpuMover:
                     WAIT=self.fused_apply == 1)
         torch.cuda.synchronize()
         logger.info("GPU mover: kernels compiled/warm in %.1f s", _t.time() - t0)
+
+    def _plan(self, load: torch.Tensor, cur: torch.Tensor, out: torch.Tensor, src: torch.Tensor, thr: float,
+              zero_local: torch.Tensor | None = None) -> None:
+        """This policy's planner kernel: out = new slot -> expert map, src = source table. zero_local (one-shot
+        all-reduce): the predictor's local histogram, reset by the kernel after the sum consumed it."""
+        z = dict(zero_ptr=zero_local, ZERO=zero_local is not None)
+        if self.policy == "replicate" and self.RR > 0:
+            replicate_plan_kernel[(1,)](load, cur, out, src, self.scratch, thr, self.eps, K=self.swaps, RR=self.RR, R=self.world,
+                                        SPR=self.spr, SPP=self.spr_pow2, E=self.E, **z)
+        elif self.policy == "lpt":
+            lpt_plan_kernel[(1,)](load, cur, out, src, self.scratch, thr, self.eps, R=self.world, P=self.P, SPR=self.spr, **z)
+        elif self.policy in ("bestpair", "replicate"):
+            bestpair_plan_kernel[(1,)](load, cur, out, src, self.scratch, thr, self.eps, K=self.swaps, R=self.world, P=self.P,
+                                       SPR=self.spr, **z)
+        else:
+            swap_plan_kernel[(1,)](load, cur, out, src, self.scratch, thr, self.eps, K=self.swaps, R=self.world, P=self.P,
+                                   SPR=self.spr, **z)
+
+    def _flip_map(self, t: int, row: torch.Tensor) -> None:
+        """Install row (slot -> expert) as layer t's maps: p2l, l2p and replica counts (current stream)."""
+        ms = self.model_state; l2p = ms.logical_to_physical_map[t]
+        map_update_kernel[(1,)](row, ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t], l2p.stride(0),
+                                R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
+
+    def _pull(self, t: int, src: torch.Tensor, seq: int) -> None:
+        """Mover stream: pull layer t's incoming experts into staging, signal completion, record done[t]."""
+        st = self.stage[t % self.nbuf]
+        if self.fused:
+            pull_all_kernel[(len(st), self.spr, self.max_chunks)](
+                src, self.view32, self.stage_ptrs[t % self.nbuf], self.off4_t[t], self.row4_t,
+                self.rank_stride4, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+        else:
+            for j, sbuf in enumerate(st):
+                row4 = self.row_bytes[j] // 4
+                off4 = (t * self.layer_bytes + self.off_j[j]) // 4
+                grid = (self.spr, triton.cdiv(row4, self.BLOCK))
+                pull_kernel[grid](src, self.view32, sbuf.reshape(-1).view(torch.int32), self.rank_stride4, off4, row4,
+                                  self.rank, SPR=self.spr, BLOCK=self.BLOCK)
+        if self.sync == "nccl":
+            self.dist.all_reduce(self.flag, group=self.group)      # all pulls done everywhere
+        elif not self.fold:     # folded: the next layer's dispatch is the barrier, nobody waits on the pulled flag
+            set_flag_kernel[(1,)](self.view32, self.rank, self.rank_stride4, self.dflag_off4[t], seq)   # my pulls of t are done
+        self.done[t].record(self.stream)
 
     def _rank_loads(self, load_gpu: torch.Tensor, p2l: torch.Tensor) -> torch.Tensor:
         """Per-rank effective load under map p2l: each replica of an expert carries load/replicas."""
@@ -794,40 +825,20 @@ class GpuMover:
         out, src = self.new_map[t], self.src[t]
         seq = self.seq_fn()
         th0 = time.perf_counter() if self.timing else 0.0
-        if self.side_plan and self.fold:
+        if self.side_plan:
             # all-reduce, plan and map flip of layer t run on the mover stream after this layer's dispatch: they
             # overlap the GEMM/combine/attention instead of sitting between dispatch and GEMM. Layer t's maps are first
             # read by layer t's router, which runs after wait_for_expert_moves(t) waits on done[t].
             self.stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(self.stream):
                 self._sum_and_plan(t, load_gpu, cur, out, src, seq)
-                ms = self.model_state; l2p = ms.logical_to_physical_map[t]
-                map_update_kernel[(1,)](out, ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
-                                        l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
-                self.map_on_side[t] = True
+                self._flip_map(t, out)
+                self._pull(t, src, seq)
         else:
             self._sum_and_plan(t, load_gpu, cur, out, src, seq)
-        st = self.stage[t % self.nbuf]
-        self.stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self.stream):
-            if self.fused:
-                pull_all_kernel[(len(st), self.spr, self.max_chunks)](
-                    src, self.view32, self.stage_ptrs[t % self.nbuf], self.off4_t[t], self.row4_t,
-                    self.rank_stride4, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
-            else:
-                for j, sbuf in enumerate(st):
-                    row4 = self.row_bytes[j] // 4
-                    off4 = (t * self.layer_bytes + self.off_j[j]) // 4
-                    grid = (self.spr, triton.cdiv(row4, self.BLOCK))
-                    pull_kernel[grid](src, self.view32, sbuf.reshape(-1).view(torch.int32), self.rank_stride4, off4, row4,
-                                      self.rank, SPR=self.spr, BLOCK=self.BLOCK)
-            if self.sync == "fabric" and self.fold:
-                pass        # folded: the next layer's dispatch is the barrier, nobody waits on the pulled flag
-            elif self.sync == "fabric":
-                set_flag_kernel[(1,)](self.view32, self.rank, self.rank_stride4, self.dflag_off4[t], seq)   # my pulls of t are done
-            else:
-                self.dist.all_reduce(self.flag, group=self.group)      # all pulls done everywhere
-            self.done[t].record(self.stream)
+            self.stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.stream):
+                self._pull(t, src, seq)
         self.issued[t] = True
         self.issued_seq[t] = seq
         if self.timing: self._thost["issue"] += time.perf_counter() - th0
@@ -837,10 +848,9 @@ class GpuMover:
         """Global load of layer t (one-shot all-reduce or flag gather) and the plan (new map + source table), on
         the current stream."""
         zero_local = None
-        self._last_local[t] = load_gpu
         if self.load_ar == "oneshot":
             e0 = self._tick("gather")
-            self._ar_fn(load_gpu.view(1, self.E), self.ar_ws, False, self.load_glob[t].view(1, self.E), self._ar_one)
+            self._ar_fn(load_gpu.view(1, self.E), self.ar_ws, False, self._glob_rows[t], self._ar_one)
             self._tock(e0)
             zero_local, load_gpu = load_gpu, self.load_glob[t]
         elif self.sync == "fabric":
@@ -858,22 +868,9 @@ class GpuMover:
                 logger.info("DBG gather L%d seq=%d sum=%.0f chk=%.0f flags=%s slot chks=%s err=%d", t, seq, float(load_gpu.sum()),
                             float((load_gpu * ar).sum()), flags, [round(r) for r in remote], int(self.err))
         e1 = self._tick("plan")
-        if self.policy == "replicate" and self.RR > 0:
-            replicate_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, self.eps, K=self.swaps, RR=self.RR, R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E,
-                                        zero_ptr=zero_local, ZERO=zero_local is not None)
-            zero_local = None
-        elif self.policy == "lpt":
-            lpt_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, self.eps, R=self.world, P=self.P, SPR=self.spr)
-        elif self.policy in ("bestpair", "replicate"):
-            bestpair_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr,
-                                       zero_ptr=zero_local, ZERO=zero_local is not None)
-            zero_local = None
-        else:
-            swap_plan_kernel[(1,)](load_gpu, cur, out, src, self.scratch, self.thr, self.eps, K=self.swaps, R=self.world, P=self.P, SPR=self.spr)
-        if zero_local is not None:          # planners without the fused reset
-            zero_local.zero_()
-        if self.load_ar == "oneshot":
-            self._last_local[t]._moeinf_dirty = False
+        self._plan(load_gpu, cur, out, src, self.thr, zero_local)
+        if zero_local is not None:
+            zero_local._moeinf_dirty = False        # the planner kernel reset it
         self._tock(e1)
         if self.stats:
             self.st_changed += (src >= 0).sum()
@@ -899,12 +896,10 @@ class GpuMover:
         if not self.issued[t]:
             return
         torch.cuda.current_stream().wait_event(self.done[t])
-        ms = self.model_state; l2p = ms.logical_to_physical_map[t]
-        if self.map_on_side[t]:
-            self.map_on_side[t] = False         # flipped by issue() on the mover stream, before done[t]
+        if self.side_plan:
+            pass                                # flipped by issue() on the mover stream, before done[t]
         elif self.fused:
-            map_update_kernel[(1,)](self.new_map[t], ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
-                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
+            self._flip_map(t, self.new_map[t])
         else:
             update_maps(t, self.new_map[t])
         self.map_applied[t] = True
@@ -924,9 +919,6 @@ class GpuMover:
                 apply_kernel[grid](src, st[j].reshape(-1).view(torch.int32), b.data.reshape(-1).view(torch.int32), row4, self.rank,
                                    SPR=self.spr, BLOCK=self.BLOCK)
         self.issued[t] = False; self.map_applied[t] = False
-
-    apply_map = wait_for_expert_moves            # old names
-    apply_weights = copy_rebalance_experts
 
     def apply(self, t: int, update_maps) -> None:
         """At layer t's hook: wait for the pulls, write staging into the weights where the
@@ -962,10 +954,7 @@ class GpuMover:
         if self.fused:
             copy_rebalance_experts_kernel[(len(st), self.spr, self.max_chunks)](
                 src, self.stage_ptrs[t % self.nbuf], self.w_ptrs[t], self.row4_t, self.rank, SPR=self.spr, BLOCK=self.BLOCK)
-            ms = self.model_state
-            l2p = ms.logical_to_physical_map[t]
-            map_update_kernel[(1,)](self.new_map[t], ms.physical_to_logical_map[t], l2p, ms.logical_replica_count[t],
-                                    l2p.stride(0), R=self.world, SPR=self.spr, SPP=self.spr_pow2, E=self.E, MAXR_POW2=self.maxr_pow2, EB=self.map_eb)
+            self._flip_map(t, self.new_map[t])
         else:
             for j, b in enumerate(self.bases[t]):
                 row4 = self.row_bytes[j] // 4

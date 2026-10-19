@@ -828,21 +828,22 @@ class EplbState:
                 _h = getattr(self.predictor, "harness", None)
                 _k = getattr(_h, "top_k", 1) or 1
                 assert _h is not None, "VLLM_PROACTIVE_MODE=gpu needs the DV harness (VLLM_DV_PREDICT=1)"
+                # VLLM_PROACTIVE_FOLD=1: ride the model's all-to-all instead of separate cross-rank waits (see
+                # _fold_post_dispatch). Needs fabric sync (the gather reads the published vectors).
+                self._fold = (os.environ.get("VLLM_PROACTIVE_FOLD", "0") == "1"
+                              and os.environ.get("VLLM_PROACTIVE_GPU_SYNC", "fabric") == "fabric")
+                self._fold_pending = None
+                self._fold_lead = int(os.environ.get("VLLM_PROACTIVE_GPU_LEAD", "2"))
                 self._gpu = GpuMover(
                     model, model_state, self._move_stream, self._move_group,
                     int(os.environ.get("VLLM_PROACTIVE_NBUF", "2")), self.device,
                     os.environ.get("VLLM_PROACTIVE_GPU_POLICY", "swap"),
                     int(os.environ.get("VLLM_PROACTIVE_GPU_SWAPS", "8")),
                     float(self._decode_threshold * _k) if self._gate_invert else 0.0,
-                    seq_fn=lambda: _h._pass + 2,
+                    seq_fn=lambda: _h._pass + 2, fold=self._fold,
                 )
                 if self._gpu.sync == "fabric":
                     _h.gpu_publish = self._gpu.publish     # predictor publishes its local load instead of all-reducing
-                # VLLM_PROACTIVE_FOLD=1: ride the model's all-to-all instead of separate cross-rank waits (see
-                # _fold_post_dispatch). Needs fabric sync (the gather reads the published vectors).
-                self._fold = os.environ.get("VLLM_PROACTIVE_FOLD", "0") == "1" and self._gpu.sync == "fabric"
-                self._fold_pending = None
-                self._gpu.fold = self._fold
                 if self._fold:
                     from vllm.model_executor.layers.fused_moe import modular_kernel as _mk
                     _mk._moeinf_post_dispatch = self._fold_post_dispatch
@@ -1557,10 +1558,9 @@ class EplbState:
         g = self._gpu
         with torch.profiler.record_function(f"moeinf/copy_rebalance_experts L{layer_idx}"):
             g.copy_rebalance_experts(layer_idx)
-        lead = int(os.environ.get("VLLM_PROACTIVE_GPU_LEAD", "2"))
-        n_layers = next(iter(self.model_states.values())).model.num_moe_layers
+        lead = self._fold_lead
         for t in ([layer_idx + lead] if layer_idx > 0 else list(range(1, lead + 1))):
-            if t < n_layers and not g.issued[t]:
+            if t < g.L and not g.issued[t]:
                 load = self.predictor.harness.pred_load_by_layer.get(t)
                 if load is not None and load.is_cuda:
                     with torch.profiler.record_function(f"moeinf/fold_issue L{t}"):
