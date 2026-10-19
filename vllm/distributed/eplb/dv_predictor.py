@@ -122,9 +122,9 @@ if _HAS_TRITON:
 if _HAS_TRITON:
 
     @triton.jit(do_not_specialize=["n_rows"])
-    def _predict_tail_kernel(h_ptr, lg_ptr, bias_ptr, load_ptr, n_rows, eps,
-                             H: tl.constexpr, E: tl.constexpr, K: tl.constexpr, HAS_BIAS: tl.constexpr,
-                             SIGMOID: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_H: tl.constexpr):
+    def predict_next_layer_load_kernel(h_ptr, lg_ptr, bias_ptr, load_ptr, n_rows, eps,
+                                       H: tl.constexpr, E: tl.constexpr, K: tl.constexpr, HAS_BIAS: tl.constexpr,
+                                       SIGMOID: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_H: tl.constexpr):
         """Fused predictor tail (live path): from the router GEMM output lg = h @ M and the residual h, compute
         rinv = 1/rms(h) per row, scale, add the next router's bias (or sigmoid(scaled) + bias), take the top-K
         experts per row and accumulate the predicted load histogram with atomics. Replaces norm + 6 elementwise
@@ -154,6 +154,8 @@ if _HAS_TRITON:
             idx = tl.argmax(x, axis=1)
             tl.atomic_add(load_ptr + idx, 1.0, mask=rmask)
             x = tl.where(eoffs[None, :] == idx[:, None], -float("inf"), x)
+
+    _predict_tail_kernel = predict_next_layer_load_kernel     # old name (tests, older scripts)
 
 
 # OFFLINE-tuned configs (experiments/dv_autotune_offline.py, A100; regenerate per
@@ -508,7 +510,7 @@ class DefaultVectorHarness:
                 hz = torch.zeros(64, H, device=device, dtype=torch.bfloat16); lz = torch.zeros(64, self.num_experts, device=device, dtype=torch.bfloat16)
                 bz = torch.zeros(self.num_experts, device=device); ld = torch.zeros(self.num_experts, device=device)
                 for hb, sg in {(self.next_bias.get(l) is not None or self.next_scoring.get(l) == "sigmoid", self.next_scoring.get(l) == "sigmoid") for l in self.next_norm}:
-                    _predict_tail_kernel[(4,)](hz, lz, bz, ld, 64, 1e-5, H=H, E=self.num_experts, K=self.top_k, HAS_BIAS=hb, SIGMOID=sg,
+                    predict_next_layer_load_kernel[(4,)](hz, lz, bz, ld, 64, 1e-5, H=H, E=self.num_experts, K=self.top_k, HAS_BIAS=hb, SIGMOID=sg,
                                                BLOCK_M=16, BLOCK_E=e_pow2, BLOCK_H=512, num_warps=4)
             torch.cuda.synchronize()
         except Exception as ex:  # noqa: BLE001
@@ -668,6 +670,30 @@ class DefaultVectorHarness:
         ss = torch.linalg.vector_norm(x, dim=-1, keepdim=True, dtype=torch.float32)
         return torch.rsqrt(ss.square_().div_(x.shape[-1]).add_(eps))
 
+    def predict_next_layer_load(self, layer_idx: int, h_resid: torch.Tensor, M: torch.Tensor) -> torch.Tensor:
+        """GPU-mover live path: this rank's predicted token count per expert for layer_idx + 1 ([E] fp32, in
+        pred_load_by_layer[layer_idx + 1]). Two launches: the folded router GEMM lg = h @ M, then
+        predict_next_layer_load_kernel (RMSNorm scale + bias/sigmoid + top-K + atomic histogram). The kernel ADDS
+        into the buffer, so it must be zero on entry: the consumer re-zeroes it after reading (publish_pred_kernel, or
+        the planner after the one-shot all-reduce); a buffer nobody consumed is reset here."""
+        logits_n = torch.matmul(h_resid, M, out=self._work_view("lg", h_resid.shape[0], M.shape[1], M.dtype, h_resid.device))  # x@M
+        T, E = logits_n.shape
+        load = self._load_bufs.get(layer_idx + 1)
+        if load is None or load.device != h_resid.device:
+            load = torch.zeros(self.num_experts, device=h_resid.device, dtype=torch.float32); self._load_bufs[layer_idx + 1] = load
+        sig = self.next_scoring.get(layer_idx) == "sigmoid"
+        bias = self.next_score_bias.get(layer_idx) if sig else self.next_bias.get(layer_idx)
+        e_pow2 = 1
+        while e_pow2 < E: e_pow2 *= 2
+        if getattr(load, "_moeinf_dirty", False):
+            load.zero_()        # last forward's count was never consumed (layer not issued): reset before adding
+        predict_next_layer_load_kernel[(triton.cdiv(T, 16),)](
+            h_resid, logits_n, bias if bias is not None else logits_n, load, T, float(self.next_norm_eps.get(layer_idx, 1e-5)),
+            H=h_resid.shape[1], E=E, K=self.top_k, HAS_BIAS=bias is not None, SIGMOID=sig, BLOCK_M=16, BLOCK_E=e_pow2, BLOCK_H=512, num_warps=4)
+        load._moeinf_dirty = True   # cleared by whoever zeroes it on the GPU (publish kernel, or the planner after the all-reduce)
+        self.pred_load_by_layer[layer_idx + 1] = load
+        return load
+
     def _predict_full(
         self, layer_idx: int, h_resid: torch.Tensor, logits: torch.Tensor | None
     ) -> torch.Tensor:
@@ -680,24 +706,11 @@ class DefaultVectorHarness:
         (gpt-oss) the RMSNorm scalar can't be dropped, so we apply
         ``logits_n = rinv·(x@M) + bias``, rinv from the residual ``h``. Returns ids."""
         M = self._ensure_M(layer_idx, h_resid)
-        logits_n = torch.matmul(h_resid, M, out=self._work_view("lg", h_resid.shape[0], M.shape[1], M.dtype, h_resid.device))  # x@M
         if (_HAS_TRITON and getattr(self, "gpu_publish", None) is not None and self.scheme != "default_vector"
                 and os.environ.get("VLLM_PROACTIVE_FUSED_TAIL", "1") == "1"):
-            # GPU-mover live path: one fused kernel for scale + bias + top-k + histogram (load buffer is zero on
-            # entry: publish re-zeroes it), then publish. 3 launches per layer instead of 11.
-            T, E = logits_n.shape
-            load = self._load_bufs.get(layer_idx + 1)
-            if load is None or load.device != h_resid.device:
-                load = torch.zeros(self.num_experts, device=h_resid.device, dtype=torch.float32); self._load_bufs[layer_idx + 1] = load
-            sig = self.next_scoring.get(layer_idx) == "sigmoid"
-            bias = self.next_score_bias.get(layer_idx) if sig else self.next_bias.get(layer_idx)
-            e_pow2 = 1
-            while e_pow2 < E: e_pow2 *= 2
-            _predict_tail_kernel[(triton.cdiv(T, 16),)](
-                h_resid, logits_n, bias if bias is not None else logits_n, load, T, float(self.next_norm_eps.get(layer_idx, 1e-5)),
-                H=h_resid.shape[1], E=E, K=self.top_k, HAS_BIAS=bias is not None, SIGMOID=sig, BLOCK_M=16, BLOCK_E=e_pow2, BLOCK_H=512, num_warps=4)
-            self.pred_load_by_layer[layer_idx + 1] = load
+            self.predict_next_layer_load(layer_idx, h_resid, M)
             return None
+        logits_n = torch.matmul(h_resid, M, out=self._work_view("lg", h_resid.shape[0], M.shape[1], M.dtype, h_resid.device))  # x@M
         if self.scheme == "default_vector" and logits is not None:
             w, ids = _route_topk(logits, self.top_k, renormalize=self.renormalize)
             W = self._scatter_w(w, ids, h_resid)

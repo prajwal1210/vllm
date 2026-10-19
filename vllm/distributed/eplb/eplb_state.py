@@ -842,6 +842,7 @@ class EplbState:
                 # _fold_post_dispatch). Needs fabric sync (the gather reads the published vectors).
                 self._fold = os.environ.get("VLLM_PROACTIVE_FOLD", "0") == "1" and self._gpu.sync == "fabric"
                 self._fold_pending = None
+                self._gpu.fold = self._fold
                 if self._fold:
                     from vllm.model_executor.layers.fused_moe import modular_kernel as _mk
                     _mk._moeinf_post_dispatch = self._fold_post_dispatch
@@ -1517,8 +1518,8 @@ class EplbState:
         if self._fold:
             # Folded ordering: pre-router = wait for my own pulls of this layer + flip its map; the weight copy and
             # the next layer's gather/plan/pull run after this layer's dispatch (_fold_post_dispatch).
-            with torch.profiler.record_function(f"moeinf/fold_map L{layer_idx}"):
-                g.apply_map(layer_idx, upd)
+            with torch.profiler.record_function(f"moeinf/wait_for_expert_moves L{layer_idx}"):
+                g.wait_for_expert_moves(layer_idx, upd)
             self._fold_pending = layer_idx
             return
         with torch.profiler.record_function(f"moeinf/gpu_apply L{layer_idx}"):
@@ -1554,8 +1555,8 @@ class EplbState:
             return
         self._fold_pending = None
         g = self._gpu
-        with torch.profiler.record_function(f"moeinf/fold_apply L{layer_idx}"):
-            g.apply_weights(layer_idx)
+        with torch.profiler.record_function(f"moeinf/copy_rebalance_experts L{layer_idx}"):
+            g.copy_rebalance_experts(layer_idx)
         lead = int(os.environ.get("VLLM_PROACTIVE_GPU_LEAD", "2"))
         n_layers = next(iter(self.model_states.values())).model.num_moe_layers
         for t in ([layer_idx + lead] if layer_idx > 0 else list(range(1, lead + 1))):
