@@ -59,6 +59,12 @@ from vllm.model_executor.layers.fused_moe import moeinf_instrument as _mi
 logger = init_logger(__name__)
 
 
+# MoEInf per-layer pre-MoE controller hook, called as (layer_idx, num_tokens) at the
+# top of the moe_forward op body -- inside the opaque op so torch.compile never traces
+# it, and skipped during CUDA-graph capture. Set by EplbState; None otherwise.
+_moeinf_pre_moe = None
+
+
 def register_layer_for_moe_forward_op(
     vllm_config: VllmConfig,
     layer: "MoERunner",
@@ -242,6 +248,9 @@ class MoERunner(MoERunnerInterface):
     Eventually, this class may be split into more specialized implementations
     for different configurations (e.g., with/without shared experts, gates, etc.).
     """
+
+    # MoE-layer ordinal for _moeinf_pre_moe (set by EplbState).
+    _moeinf_layer_idx: int | None = None
 
     def __init__(
         self,
@@ -884,6 +893,13 @@ class MoERunner(MoERunnerInterface):
 
         Returns a single tensor of combined fused and shared output (if present).
         """
+        if (
+            _moeinf_pre_moe is not None
+            and self._moeinf_layer_idx is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            _moeinf_pre_moe(self._moeinf_layer_idx, hidden_states.shape[0])
+
         # TODO(bnell): this can be removed after MK migration is complete.
         self.routed_experts._ensure_moe_quant_config_init()
 

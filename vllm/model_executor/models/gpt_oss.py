@@ -10,7 +10,8 @@ from transformers import GptOssConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
-from vllm.distributed.eplb.dv_predictor import get_dv_harness, wire_dv_predictor
+from vllm.distributed.eplb.dv_ops import dv_step
+from vllm.distributed.eplb.dv_predictor import wire_dv_predictor
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -321,9 +322,7 @@ class TransformerBlock(torch.nn.Module):
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         # MoEInf default-vector predictor (no-op unless VLLM_DV_PREDICT=1).
-        _dv = get_dv_harness()
-        if _dv is not None and getattr(self, "dv_key", None) is not None:
-            _dv.step(self.dv_key, residual, hidden_states)
+        dv_step(self, residual, hidden_states)
         output = self.mlp(hidden_states)
         return output, residual
 

@@ -33,7 +33,8 @@ from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
-from vllm.distributed.eplb.dv_predictor import get_dv_harness, wire_dv_predictor
+from vllm.distributed.eplb.dv_ops import dv_step
+from vllm.distributed.eplb.dv_predictor import wire_dv_predictor
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -428,9 +429,7 @@ class Qwen3MoeDecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         # MoEInf default-vector predictor (no-op unless VLLM_DV_PREDICT=1). `residual`
         # is the post-attention residual h; `hidden_states` is the MoE input norm(h).
-        _dv = get_dv_harness()
-        if _dv is not None and getattr(self, "dv_key", None) is not None:
-            _dv.step(self.dv_key, residual, hidden_states)
+        dv_step(self, residual, hidden_states)
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 

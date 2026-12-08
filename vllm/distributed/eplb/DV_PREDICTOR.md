@@ -91,8 +91,14 @@ VLLM_PROACTIVE_MODE=per_layer_overlap VLLM_PROACTIVE_K=1 \
 VLLM_PROACTIVE_NBUF=2 VLLM_PROACTIVE_GATE_INVERT=1 VLLM_PROACTIVE_DECODE_THRESHOLD=1024 \
 CUDA_DEVICE_MAX_CONNECTIONS=8
 ```
-Eager only (`enforce_eager=True`) — the topk/bincount/`.cpu()` can't run in a CUDA
-graph; routing is identical eager vs graph so this is not a measurement compromise.
+torch.compile + CUDA graphs (vLLM defaults) are supported: the model calls
+`dv_ops.dv_step` (custom op `vllm::moeinf_dv_step`, opaque to Dynamo,
+`mutates_args=["moe_input"]` so it stays ordered), and the placement hook runs at the
+top of the `moe_forward` op body (`moe_runner._moeinf_pre_moe`) instead of as a module
+pre-hook (Dynamo would trace a pre-hook once and freeze it). Both are no-ops during
+CUDA-graph capture: graph-replayed steps (decode / small mixed steps up to the capture
+size) are not balanced, which the gate (DP-mean tokens >= 1024 > capture size) already
+implies. `enforce_eager=True` still works and is what the synthetic boards use.
 `num_redundant_experts=0` (MinMove needs `num_replicas == num_logical`).
 
 ### Env vars

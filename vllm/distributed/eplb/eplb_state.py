@@ -371,8 +371,9 @@ class EplbState:
         )
         # Mode: "whole_pass" = rearrange all layers between passes at eplb_step
         # (graph-safe, coarse). "per_layer_sync" = L1: synchronous per-layer
-        # placement via forward pre-hooks before each MoE layer (eager only;
-        # tests the straggler benefit of the real per-layer design).
+        # placement at the top of each MoE layer's moe_forward op (skipped on
+        # CUDA-graph-replayed steps; tests the straggler benefit of the real
+        # per-layer design).
         self.proactive_mode: str = os.environ.get(
             "VLLM_PROACTIVE_MODE", "whole_pass"
         )
@@ -1145,30 +1146,20 @@ class EplbState:
         self._rearrange_from_logical_load(loads)
 
     def _register_proactive_layer_hooks(self, model: MixtureOfExperts) -> None:
-        """Attach a forward pre-hook to each MoE layer so its experts are placed
-        for the predicted load *before* it routes/computes (L1, eager only --
-        pre-hooks do not run inside a captured CUDA graph)."""
+        """Run the proactive hook at the top of each MoE layer's moe_forward op body,
+        so its experts are placed for the predicted load *before* it routes/computes.
+        The op is opaque to torch.compile and the hook is skipped during CUDA-graph
+        capture: it runs on every step that is not replayed from a graph. (A module
+        forward pre-hook would be traced by Dynamo and frozen into the graph.)"""
         if self._proactive_hooks_registered:
             return
+        from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
         moe_layers = list(model.moe_layers)
-
-        def make_hook(idx: int):
-            def _pre_hook(_module, _args, _kwargs):
-                # Live per-forward token count from the MoE input (any tensor
-                # arg has shape [num_tokens, ...]) -- the decode/prefill gate
-                # must not depend on the token recorder being enabled.
-                num_tokens = None
-                for a in list(_args) + list(_kwargs.values()):
-                    if isinstance(a, torch.Tensor) and a.dim() >= 2:
-                        num_tokens = a.shape[0]
-                        break
-                self._proactive_layer_hook(idx, num_tokens)
-                return None
-
-            return _pre_hook
-
         for layer_idx, module in enumerate(moe_layers):
-            module.register_forward_pre_hook(make_hook(layer_idx), with_kwargs=True)
+            assert isinstance(module, moe_runner.MoERunner), type(module)
+            module._moeinf_layer_idx = layer_idx
+        moe_runner._moeinf_pre_moe = self._proactive_layer_hook
         self._proactive_hooks_registered = True
         logger.info(
             "Registered proactive per-layer hooks on %d MoE layers", len(moe_layers)

@@ -29,7 +29,8 @@ from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
-from vllm.distributed.eplb.dv_predictor import get_dv_harness, wire_dv_predictor
+from vllm.distributed.eplb.dv_ops import dv_step
+from vllm.distributed.eplb.dv_predictor import wire_dv_predictor
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.attention import Attention
@@ -369,9 +370,7 @@ class NemotronHMoEDecoderLayer(nn.Module):
 
         # MoEInf default-vector predictor (no-op unless VLLM_DV_PREDICT=1). Keyed by
         # MoE ordinal (dv_key), not layer_idx: Mamba/attention layers interleave.
-        _dv = get_dv_harness()
-        if _dv is not None and getattr(self, "dv_key", None) is not None:
-            _dv.step(self.dv_key, residual, hidden_states)
+        dv_step(self, residual, hidden_states)
         hidden_states = self.mixer(hidden_states)
         return hidden_states, residual
 
