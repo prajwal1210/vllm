@@ -646,6 +646,11 @@ class GpuMover:
         # ---- staging (nbuf sets), tables, events, barrier flag
         self.nbuf = max(2, int(nbuf))
         self.stage = [[torch.empty_like(b) for b in self.bases[0]] for _ in range(self.nbuf)]
+        stage_b = sum(b.numel() * b.element_size() for b in self.bases[0]) * self.nbuf
+        # MOEINF_MEM line: parsed by experiments/e2e_prefill (memory accounting per arm)
+        logger.info("MOEINF_MEM rank %d: expert weights %.3f GiB (%d slots/layer, %d replica: %.3f GiB), staging %.3f GiB "
+                    "(x%d layers), fabric total %.3f GiB", self.rank, self.layer_bytes * self.L / 2**30, self.spr, self.RR,
+                    self.layer_bytes * self.L * self.RR / max(1, self.spr) / 2**30, stage_b / 2**30, self.nbuf, total / 2**30)
         self.new_map = torch.empty(self.L, self.P, dtype=torch.int32, device=device)
         self.src = torch.full((self.L, self.P), -1, dtype=torch.int32, device=device)
         self.done = [torch.cuda.Event() for _ in range(self.L)]

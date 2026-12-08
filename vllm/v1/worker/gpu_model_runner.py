@@ -259,12 +259,18 @@ logger = init_logger(__name__)
 # enforce-eager (events are illegal in CUDA-graph capture). Per-rank file.
 import atexit as _atexit_fw
 import os as _os_fw
+import time as _time_fw
 
 _fw_path: "str | None" = None
 _fw_ev0 = None
 _fw_ev1 = None
-_fw_acc: list = []  # (num_tokens, ms)
+_fw_acc: list = []  # (num_tokens, ms, wall time s)
 _fw_n = 0
+_fw_last_dump = [0.0]
+_record_routes_on = bool(_os_fw.environ.get("VLLM_RECORD_ROUTES"))
+# VLLM_LOG_FORWARD_TOKENS_ONLY=1: log num_tokens and wall time only, no CUDA events and no per-forward sync (serving
+# runs: the sync would stop the host from running ahead and distort latency); forward_ms is then 0.
+_fw_tok_only = _os_fw.environ.get("VLLM_LOG_FORWARD_TOKENS_ONLY", "0") == "1"
 
 
 def _fw_dump():
@@ -284,7 +290,7 @@ def _fw_dump():
     _p = (_fw_path[:-4] if _fw_path.endswith(".npz") else _fw_path) + f"_r{_r}.npz"
     _a = _np.array(_fw_acc)
     _tmp = f"{_p}.tmp{_os_fw.getpid()}.npz"   # atomic: servers are killed by signal, atexit may never run
-    _np.savez(_tmp, num_tokens=_a[:, 0].astype(_np.int64), forward_ms=_a[:, 1])
+    _np.savez(_tmp, num_tokens=_a[:, 0].astype(_np.int64), forward_ms=_a[:, 1], t_wall=_a[:, 2])
     _os_fw.replace(_tmp, _p)
 
 
@@ -3951,7 +3957,7 @@ class GPUModelRunner(
         global _fw_path, _fw_ev0, _fw_ev1, _fw_n
         if _fw_path is None:
             _fw_path = _os_fw.environ.get("VLLM_LOG_FORWARD", "")
-            logger.info("VLLM_LOG_FORWARD=%r (per-forward CUDA-event log, dumped every 100 forwards)", _fw_path)
+            logger.info("VLLM_LOG_FORWARD=%r (per-forward log, written every 100 forwards or 5 s)", _fw_path)
             if _fw_path:
                 _atexit_fw.register(_fw_dump)
         _fw = bool(_fw_path) and not (
@@ -3966,7 +3972,9 @@ class GPUModelRunner(
                 if input_ids is not None
                 else (int(inputs_embeds.shape[0]) if inputs_embeds is not None else 0)
             )
-            _fw_ev0.record()
+            _fw_t = _time_fw.time()
+            if not _fw_tok_only:
+                _fw_ev0.record()
         _out = self.model(
             input_ids=input_ids,
             positions=positions,
@@ -3975,11 +3983,17 @@ class GPUModelRunner(
             **model_kwargs,
         )
         if _fw:
-            _fw_ev1.record()
-            _fw_ev1.synchronize()
-            _fw_acc.append((_nt, _fw_ev0.elapsed_time(_fw_ev1)))
+            if _fw_tok_only:
+                _fw_acc.append((_nt, 0.0, _fw_t))
+            else:
+                _fw_ev1.record()
+                _fw_ev1.synchronize()
+                _fw_acc.append((_nt, _fw_ev0.elapsed_time(_fw_ev1), _fw_t))
             _fw_n += 1
-            if _fw_n % 100 == 0:
+            # every 100 forwards, and at least every 5 s: servers are killed by signal (atexit never runs), so the
+            # tail of a run would otherwise be missing from the file
+            if _fw_n % 100 == 0 or _fw_t - _fw_last_dump[0] > 5.0:
+                _fw_last_dump[0] = _fw_t
                 _fw_dump()
         return _out
 
@@ -4321,6 +4335,11 @@ class GPUModelRunner(
             num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
+            if _record_routes_on:
+                # MoEInf route recorder: requests and prefill-chunk tokens of this step (one-token requests decode)
+                from vllm.model_executor.layers.fused_moe import moeinf_instrument as _mi_rr
+
+                _mi_rr.set_step_info(num_reqs, int(num_tokens_unpadded) - int((num_scheduled_tokens_np == 1).sum()))
 
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,

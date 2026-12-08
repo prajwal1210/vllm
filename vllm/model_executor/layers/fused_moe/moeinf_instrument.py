@@ -76,8 +76,16 @@ def _savez_atomic(path: str, **arrays) -> None:
 # ---- route trace + full load (logical ids, GLOBAL over the EP group, written by rank 0) --
 _ROUTE_PATH = os.environ.get("VLLM_RECORD_ROUTES", "")
 _FULL_LOAD_PATH = os.environ.get("VLLM_DUMP_FULL_LOAD", "")
-_route_rows: dict = {"counts": [], "pass_id": [], "layer_idx": [], "num_tokens": []}
-_route_last = [-1]
+_route_rows: dict = {"counts": [], "pass_id": [], "layer_idx": [], "num_tokens": [], "num_reqs": [], "prefill_tokens": []}
+_step_info = [0, 0]   # this rank's (requests, prefill tokens) in the current forward (set_step_info)
+
+
+def set_step_info(num_reqs: int, prefill_tokens: int) -> None:
+    """Model-runner hook before each real forward: this rank's request count and its tokens that are not one-token
+    decode steps (prefill chunks). The route recorder all-reduces them with the histogram, so a forward is decode-only
+    exactly when its global prefill_tokens is 0, and its global num_reqs is the decode batch."""
+    _step_info[0] = num_reqs
+    _step_info[1] = prefill_tokens
 _route_pass: dict[int, int] = {}
 _full_load_acc: dict[int, np.ndarray] = {}
 _route_registered = False
@@ -94,6 +102,8 @@ def _dump_routes() -> None:
             pass_id=np.array(_route_rows["pass_id"], dtype=np.int64),
             layer_idx=np.array(_route_rows["layer_idx"], dtype=np.int64),
             num_tokens=np.array(_route_rows["num_tokens"], dtype=np.int64),
+            num_reqs=np.array(_route_rows["num_reqs"], dtype=np.int64),
+            prefill_tokens=np.array(_route_rows["prefill_tokens"], dtype=np.int64),
             meta=np.array(
                 {"num_layers": int(max(_route_rows["layer_idx"])) + 1}, dtype=object
             ),
@@ -110,66 +120,86 @@ def _dump_routes() -> None:
         )
 
 
+_step_vecs: list = []        # this forward's (layer, GPU histogram) pairs, reduced once in flush_step()
+_step_meta = [0, 0, 0]       # this forward's (tokens, requests, prefill tokens) on this rank; zeros on dummy runs
+_route_last_dump = [0.0]
+
+
 def record_routes(router, topk_ids: torch.Tensor) -> None:
-    """Router hook (pre-EPLB map): global logical histogram of this layer's routing."""
+    """Router hook (pre-EPLB map): queue this layer's logical-expert histogram (GPU, no sync). When the layer index
+    wraps (the next forward's first MoE layer), flush_step() all-reduces the previous forward's histograms over the EP
+    group in ONE collective and copies them to the host once (rank 0 records). The flush lives here, not in the model
+    runner, because every rank runs every MoE layer of every forward under DP lockstep, real or dummy (dummy runs take a
+    different model-runner path); the last forward is flushed by flush_routes()."""
     if not (_ROUTE_PATH or _FULL_LOAD_PATH) or _capturing():
         return
-    global _route_registered
-    rank, world = _ep_rw()
-    # GLOBAL histogram: under TP1 x DP every EP rank routes its own tokens, so the count
-    # is all-reduced over the EP group (sum, plus the token count) before rank 0 records
-    # it. Every rank must reach this point for every MoE layer (they do: same model, same
-    # layer order, eager). Recording arms are never timing arms, so the collective is fine.
-    n_tok = int(topk_ids.shape[0])
-    vec = torch.bincount(
-        topk_ids.reshape(-1).long(), minlength=router.global_num_experts
-    ).to(torch.int64)
-    # vLLM's profile / dummy runs (random tokens, no attention metadata) must not enter the
-    # map: they were ~1/3 of its activations. Contribute zeros but stay in the collective
-    # (ranks may disagree on dummy-vs-real under DP lockstep, so no early return).
+    layer = layer_index_for(router)
+    if _step_vecs and layer <= _step_vecs[-1][0]:
+        flush_step()
+    vec = torch.bincount(topk_ids.reshape(-1).long(), minlength=router.global_num_experts).to(torch.int64)
+    # vLLM's profile / dummy runs (random tokens, no attention metadata) must not enter the map (they were ~1/3 of its
+    # activations): zeros, but stay in the collective (ranks may disagree on dummy-vs-real under DP lockstep)
+    dummy = False
     try:
         from vllm.forward_context import get_forward_context
 
-        if get_forward_context().attn_metadata is None:
-            vec = torch.zeros_like(vec)
-            n_tok = 0
+        dummy = get_forward_context().attn_metadata is None
     except Exception:
         pass
+    if dummy:
+        vec = torch.zeros_like(vec)
+    if not _step_vecs:
+        _step_meta[:] = [0, 0, 0] if dummy else [int(topk_ids.shape[0]), _step_info[0], _step_info[1]]
+    _step_vecs.append((layer, vec))
+
+
+def flush_step() -> None:
+    """Model-runner hook after each forward: one all-reduce + one device-to-host copy for the whole forward."""
+    global _route_registered
+    if not _step_vecs:
+        return
+    layers = [l for l, _ in _step_vecs]
+    E = _step_vecs[0][1].numel()
+    meta = torch.zeros(1, E, dtype=torch.int64)
+    meta[0, :3] = torch.tensor(_step_meta, dtype=torch.int64)
+    M = torch.cat([torch.stack([v for _, v in _step_vecs]), meta.to(_step_vecs[0][1].device)])
+    _step_vecs.clear()
+    rank, world = _ep_rw()
     if world > 1:
         from vllm.distributed.parallel_state import get_ep_group
 
-        vec = torch.cat([vec, torch.tensor([n_tok], device=vec.device, dtype=torch.int64)])
-        torch.distributed.all_reduce(vec, group=get_ep_group().device_group)
-        n_tok = int(vec[-1].item())
-        vec = vec[:-1]
-    if rank != 0 or n_tok == 0:
+        torch.distributed.all_reduce(M, group=get_ep_group().device_group)
+    if rank != 0:
+        return
+    M = M.cpu().numpy()
+    n_tok, n_req, n_pre = (int(x) for x in M[-1, :3])
+    if n_tok == 0:
         return
     if not _route_registered:
         atexit.register(_dump_routes)
         _route_registered = True
-        logger.info(
-            "MoEInf route recording ENABLED routes=%s full_load=%s",
-            _ROUTE_PATH or "-",
-            _FULL_LOAD_PATH or "-",
-        )
-    layer = layer_index_for(router)
-    cnt = vec.to("cpu").numpy()
-    if _FULL_LOAD_PATH:
-        prev = _full_load_acc.get(layer)
-        _full_load_acc[layer] = cnt.astype(np.int64) if prev is None else prev + cnt
-    if _ROUTE_PATH:
-        pid = _route_pass.get(layer, 0)
-        _route_pass[layer] = pid + 1
-        _route_rows["counts"].append(cnt)
-        _route_rows["pass_id"].append(pid)
-        _route_rows["layer_idx"].append(layer)
-        _route_rows["num_tokens"].append(n_tok)
-    # flush at every pass boundary (layer index wraps) and every 64 rows: atexit is unreliable
-    # (workers get hard-killed), and a whole pass must never be lost
-    n = len(_route_rows["counts"]) if _ROUTE_PATH else sum(_route_pass.values())
-    if (n and n % 64 == 0) or layer < _route_last[0]:
+        logger.info("MoEInf route recording ENABLED routes=%s full_load=%s", _ROUTE_PATH or "-", _FULL_LOAD_PATH or "-")
+    for layer, cnt in zip(layers, M[:-1]):
+        if _FULL_LOAD_PATH:
+            prev = _full_load_acc.get(layer)
+            _full_load_acc[layer] = cnt.astype(np.int64) if prev is None else prev + cnt
+        if _ROUTE_PATH:
+            pid = _route_pass.get(layer, 0)
+            _route_pass[layer] = pid + 1
+            _route_rows["counts"].append(cnt)
+            _route_rows["pass_id"].append(pid)
+            _route_rows["layer_idx"].append(layer)
+            _route_rows["num_tokens"].append(n_tok)
+            _route_rows["num_reqs"].append(n_req)
+            _route_rows["prefill_tokens"].append(n_pre)
+    # the file is rewritten whole, so not too often (a serving run reaches hundreds of MB): every 30 s and at the end
+    # (flush_routes / atexit; workers can be hard-killed, so the periodic write bounds the loss)
+    import time as _t
+
+    now = _t.time()
+    if now - _route_last_dump[0] > 30.0:
+        _route_last_dump[0] = now
         _dump_routes()
-    _route_last[0] = layer
 
 
 # ---- per-rank expert-load + kernel-time rows (physical ids) ------------------
